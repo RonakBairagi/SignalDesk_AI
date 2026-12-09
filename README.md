@@ -85,33 +85,23 @@ npm.cmd run lint
 
 ---
 
-## 5. Production Deployment Architecture (Option A: Vercel Frontend + Render FastAPI Backend)
+## 5. Unified Deployment on Vercel (Single Project & Domain via Vercel Services)
 
-SignalDesk AI is designed to deploy cleanly with **separated frontend and backend hosting**:
+SignalDesk AI uses **Vercel Services** via the root [vercel.json](vercel.json) to deploy both the Vite frontend and the FastAPI backend under a single Vercel project and domain:
 
-- **Why Option A instead of Vercel Multi-Service Beta or Netlify/Cloudflare static-only hosting:**
-  1. In this GitHub repository, all files sit inside `New folder (19)/`, so the Git root `/` has no `index.html` or `package.json`.
-  2. The FastAPI backend depends on `yfinance` (`pandas`, `numpy`, `lxml`, `curl_cffi`, ~199 MB site-packages locally), uses SQLite persistence, and runs sequential multi-provider LLM calls—all of which fit a dedicated Python ASGI service cleanly without serverless size or timeout constraints.
+- **`frontend` service (`frontend/`):** `framework: "vite"`, `buildCommand: "npm run build"`, `outputDirectory: "dist"`. Serves `/` and client-side SPA routes via the catch-all rewrite `/(.*)`.
+- **`backend` service (`backend/`):** `framework: "fastapi"`, `entrypoint: "main:app"` (re-exporting `app` from `app/main.py`). Serves `/api` and `/api/(.*)` with path preservation.
 
-### A. Frontend on Vercel (Static Vite Site)
+### Vercel Dashboard Setup
 1. Import `https://github.com/RonakBairagi/SignalDesk_AI.git` in Vercel.
-2. Set **Root Directory** to `New folder (19)/frontend`.
-3. Set **Framework Preset** to `Vite`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
-4. [frontend/vercel.json](frontend/vercel.json) rewrites `/(.*)` to `/index.html` so SPA navigation and browser refreshes never return `404`.
-5. Add Environment Variable in Vercel:
-   - `VITE_API_URL=https://<your-backend-domain>.onrender.com` *(public backend base URL; never add `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` to Vercel frontend env vars)*.
-
-### B. Backend on Render (Python FastAPI Web Service)
-1. Create a Web Service in Render from `https://github.com/RonakBairagi/SignalDesk_AI.git`.
-2. Set **Root Directory** to `New folder (19)/backend`.
-3. Set **Build Command** to `pip install -r requirements.txt` and **Start Command** to `uvicorn main:app --host 0.0.0.0 --port $PORT`.
-4. Set **Health Check Path** to `/api/health`.
-5. Add server-side **Environment Variables** in Render:
-   - `CORS_ORIGINS=https://<your-vercel-app>.vercel.app` (comma-separated exact origins)
-   - Optional `CORS_ORIGIN_REGEX=https://<your-vercel-project>-.*\.vercel\.app` for preview deployments
+2. Keep **Root Directory** at `.` (repository root).
+3. Set **Framework Preset** to **`Services`** (under Build and Deployment Settings).
+4. Add server-side **Environment Variables** in Vercel Project Settings:
    - `GEMINI_API_KEY`, `GEMINI_MODEL`
    - `OPENAI_API_KEY`, `OPENAI_MODEL`
    - `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`
+   *(Do not prefix API keys with `VITE_`, and leave `VITE_API_URL` unset so the frontend uses same-origin `/api/*` routes.)*
+5. Note on serverless storage: on Vercel, SQLite automatically uses `/tmp/signaldesk.db` (ephemeral across cold starts). Demo Mode works out of the box without API keys.
 
 ---
 

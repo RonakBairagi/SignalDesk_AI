@@ -44,7 +44,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (!contentType.includes('application/json')) {
     throw new Error(
       `API endpoint (${targetUrl}) returned '${contentType || 'unknown'}' instead of JSON. ` +
-        'Ensure VITE_API_URL is configured to your FastAPI backend URL when frontend and backend are hosted separately.'
+        'Ensure the /api/* rewrite routes to the FastAPI backend service (or set VITE_API_URL if hosted separately).'
     );
   }
 
