@@ -85,7 +85,22 @@ npm.cmd run lint
 
 ---
 
-## 5. Demonstrating the Market Shock Workflow
+## 5. Vercel Multi-Service Deployment
+
+SignalDesk AI includes a root-level [vercel.json](vercel.json) configured with Vercel's **Services** schema (`frontend` Vite app + `backend` FastAPI app at `main:app`, routing `/api` and `/api/(.*)` to `backend` and `/(.*)` to `frontend`).
+
+1. In the **Vercel Dashboard**, import `https://github.com/RonakBairagi/SignalDesk_AI.git`.
+2. Set the project **Root Directory** to `New folder (19)` (since the project files live under `New folder (19)/` in this repository).
+3. Add server-side **Environment Variables** in Vercel Project Settings (Production / Preview as needed):
+   - `GEMINI_API_KEY`, `GEMINI_MODEL`
+   - `OPENAI_API_KEY`, `OPENAI_MODEL`
+   - `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`
+   *(Do not prefix provider API keys with `VITE_`.)*
+4. Note on serverless storage: on Vercel, SQLite automatically falls back to `/tmp/signaldesk.db`, which is ephemeral across cold starts. Demo Mode works out of the box without API keys.
+
+---
+
+## 6. Demonstrating the Market Shock Workflow
 
 1. Run a baseline analysis for `INFY.NS` or `TCS.NS` in **Research Overview**.
 2. Open **Trust & Shock Lab**.
@@ -99,7 +114,7 @@ npm.cmd run lint
 
 ---
 
-## 6. Market Data, Security & Limitations
+## 7. Market Data, Security & Limitations
 
 - **Market Data:** `yfinance` provides unofficial Yahoo Finance historical daily bars and delayed snapshots; it is not an official NSE/BSE feed. Official exchange filings are linked for manual verification rather than scraped automatically.
 - **Security:** Untrusted inputs are wrapped in `<UNTRUSTED_RESEARCH_DATA>` tags and screened for prompt injection, private/loopback SSRF URLs, and stale date mismatches. Pattern checks reduce manipulation risk but do not guarantee immunity against all novel prompt-injection attacks.

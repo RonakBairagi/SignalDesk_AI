@@ -72,8 +72,22 @@ def get_settings() -> Settings:
     """Return cached settings read from current process environment."""
     raw_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
     origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    for vercel_host_var in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        host = os.getenv(vercel_host_var, "").strip()
+        if host:
+            origin = host if host.startswith("http") else f"https://{host}"
+            if origin not in origins:
+                origins.append(origin)
+
     raw_db = os.getenv("DATABASE_PATH", "").strip()
-    db_path = raw_db if raw_db else str(_BACKEND_DIR / "signaldesk.db")
+    if raw_db:
+        db_path = raw_db
+    elif os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        # Vercel function filesystem outside /tmp is read-only
+        db_path = "/tmp/signaldesk.db"
+    else:
+        db_path = str(_BACKEND_DIR / "signaldesk.db")
+
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
