@@ -12,7 +12,7 @@ import type {
   SystemStatus,
 } from './types';
 
-const API_BASE = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '');
+const API_BASE = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/$/, '');
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const targetUrl = url.startsWith('http') ? url : `${API_BASE}${url}`;
@@ -24,17 +24,28 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   });
 
+  const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
-    try {
-      const data = (await res.json()) as { detail?: string };
-      if (data?.detail) {
-        message = data.detail;
+    if (contentType.includes('application/json')) {
+      try {
+        const data = (await res.json()) as { detail?: string };
+        if (data?.detail) {
+          message = data.detail;
+        }
+      } catch {
+        // ignore malformed error json
       }
-    } catch {
-      // ignore non-json error bodies
     }
     throw new Error(message);
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      `API endpoint (${targetUrl}) returned '${contentType || 'unknown'}' instead of JSON. ` +
+        'Ensure VITE_API_URL is configured to your FastAPI backend URL when frontend and backend are hosted separately.'
+    );
   }
 
   return (await res.json()) as T;

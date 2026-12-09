@@ -45,6 +45,7 @@ class Settings(BaseModel):
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+    cors_origin_regex: str | None = Field(default=None)
 
     @property
     def is_gemini_configured(self) -> bool:
@@ -71,13 +72,19 @@ class Settings(BaseModel):
 def get_settings() -> Settings:
     """Return cached settings read from current process environment."""
     raw_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
-    origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
-    for vercel_host_var in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
-        host = os.getenv(vercel_host_var, "").strip()
+    origins = [o.strip() for o in raw_origins.split(",") if o.strip() and o.strip() != "*"]
+    for host_var in (
+        "VERCEL_URL",
+        "VERCEL_BRANCH_URL",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+        "RENDER_EXTERNAL_URL",
+    ):
+        host = os.getenv(host_var, "").strip()
         if host:
             origin = host if host.startswith("http") else f"https://{host}"
             if origin not in origins:
                 origins.append(origin)
+    raw_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None
 
     raw_db = os.getenv("DATABASE_PATH", "").strip()
     if raw_db:
@@ -101,4 +108,5 @@ def get_settings() -> Settings:
         ai_max_output_tokens=int(os.getenv("AI_MAX_OUTPUT_TOKENS", "1400")),
         market_data_timeout_seconds=float(os.getenv("MARKET_DATA_TIMEOUT_SECONDS", "15")),
         cors_origins=origins,
+        cors_origin_regex=raw_regex,
     )
