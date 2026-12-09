@@ -1,0 +1,710 @@
+"""Unit and integration tests for SignalDesk AI (3-provider architecture + 8 PromptWaves requirements)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.database import Database
+from app.main import app, get_db, get_market_adapter, get_settings
+from app.schemas import (
+    Company,
+    CompanyResearchBundle,
+    EvidenceSource,
+    MarketDataPoint,
+    MarketShockSubmission,
+    PortfolioHoldingInput,
+    PortfolioUpdateRequest,
+    PriceBar,
+    ProviderId,
+    ResearchClaim,
+    RiskLimit,
+    StressTestScenarioInput,
+    TokenUsage,
+)
+from app.services.ai_provider import (
+    AIProvider,
+    AIProviderError,
+    AnthropicProvider,
+    GeminiProvider,
+    OpenAIProvider,
+)
+from app.services.council import evaluate_forecast_against_market, execute_research_run
+from app.services.evidence_engine import (
+    detect_prompt_injection,
+    detect_stale_date_mismatch,
+    screen_market_shock_submission,
+    verify_claims_against_sources,
+)
+from app.services.market_data import MarketDataAdapter, normalize_ticker
+from app.services.market_shock import get_shock_scenarios, run_market_shock_test
+from app.services.portfolio import (
+    compute_series_max_drawdown_pct,
+    evaluate_portfolio,
+    simulate_stress_test,
+)
+
+
+class StubMarketDataAdapter(MarketDataAdapter):
+    """Deterministic test adapter simulating available, benchmark (^NSEI), and unavailable market data."""
+
+    adapter_name = "stub_test_adapter"
+
+    def __init__(self, fail_tickers: set[str] | None = None) -> None:
+        self.fail_tickers = fail_tickers or set()
+
+    def get_supported_companies(self) -> list[Company]:
+        return [
+            Company(ticker="TCS.NS", name="Tata Consultancy Services Limited", sector="Information Technology"),
+            Company(ticker="HDFCBANK.NS", name="HDFC Bank Limited", sector="Financial Services"),
+            Company(ticker="RELIANCE.NS", name="Reliance Industries Limited", sector="Energy"),
+        ]
+
+    def fetch_latest_close(self, ticker: str) -> tuple[float | None, str | None, str | None]:
+        t = normalize_ticker(ticker)
+        if t in self.fail_tickers:
+            return None, None, "Unknown"
+        prices = {"TCS.NS": 4020.0, "HDFCBANK.NS": 1710.0, "RELIANCE.NS": 1310.0, "^NSEI": 24500.0}
+        sectors = {
+            "TCS.NS": "Information Technology",
+            "HDFCBANK.NS": "Financial Services",
+            "RELIANCE.NS": "Energy",
+        }
+        return prices.get(t, 500.0), "2026-12-08T15:30:00+05:30", sectors.get(t, "Industrials")
+
+    def fetch_company_research(self, ticker: str, period: str = "6mo") -> CompanyResearchBundle:
+        t = normalize_ticker(ticker)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if t in self.fail_tickers:
+            return CompanyResearchBundle(
+                company=Company(ticker=t, name=t, sector="Unknown"),
+                retrieved_at=now_iso,
+                data_status="unavailable",
+                freshness_status="unavailable",
+                source_attribution="Stub Unavailable Feed",
+                source_limitation_note="Simulated outage for testing.",
+                period=period,
+                warnings=["Market data unavailable for requested ticker."],
+            )
+
+        price, obs_ts, sector = self.fetch_latest_close(t)
+        assert price is not None
+        bars = [
+            PriceBar(date="2026-10-01", close=round(price * 0.94, 2)),
+            PriceBar(date="2026-11-01", close=round(price * 1.05, 2)),
+            PriceBar(date="2026-11-15", close=round(price * 0.91, 2)),
+            PriceBar(date="2026-12-08", close=price),
+        ]
+        latest = MarketDataPoint(
+            instrument_id=t,
+            metric="last_close_price",
+            label="Latest Daily Close",
+            value=price,
+            unit="INR",
+            source="Stub Test Feed",
+            observation_timestamp=obs_ts,
+            retrieval_timestamp=now_iso,
+            data_period="1d_close",
+            freshness_status="delayed",
+        )
+        pe_pt = MarketDataPoint(
+            instrument_id=t,
+            metric="trailing_pe",
+            label="Trailing P/E Ratio",
+            value=29.5,
+            unit="x",
+            source="Stub Test Feed",
+            observation_timestamp=obs_ts,
+            retrieval_timestamp=now_iso,
+            data_period="snapshot",
+            freshness_status="delayed",
+        )
+        roe_pt = MarketDataPoint(
+            instrument_id=t,
+            metric="roe",
+            label="Return on Equity",
+            value=42.1,
+            unit="%",
+            source="Stub Test Feed",
+            observation_timestamp=obs_ts,
+            retrieval_timestamp=now_iso,
+            data_period="snapshot",
+            freshness_status="delayed",
+        )
+        ret_pt = MarketDataPoint(
+            instrument_id=t,
+            metric="period_price_change_pct",
+            label="6MO Price Return",
+            value=6.38,
+            unit="%",
+            source="Stub Test Feed",
+            observation_timestamp=obs_ts,
+            retrieval_timestamp=now_iso,
+            data_period=period,
+            freshness_status="historical",
+        )
+        sources = [
+            EvidenceSource(
+                source_id="SRC-MKT-PRICE",
+                title=f"{t} Historical Daily Price Series",
+                url=f"https://finance.yahoo.com/quote/{t}",
+                url_valid=True,
+                publisher="Yahoo Finance (Test Stub)",
+                publication_date="2026-12-08",
+                retrieval_timestamp=now_iso,
+                source_type="market_data",
+                retrieval_status="retrieved",
+                excerpt=f"Latest retrieved daily close for {t} on 2026-12-08 is INR {price:.2f}.",
+            ),
+            EvidenceSource(
+                source_id="SRC-MKT-FUND",
+                title=f"{t} Fundamental Snapshot",
+                url=f"https://finance.yahoo.com/quote/{t}/key-statistics",
+                url_valid=True,
+                publisher="Yahoo Finance (Test Stub)",
+                publication_date="2026-12-08",
+                retrieval_timestamp=now_iso,
+                source_type="market_data",
+                retrieval_status="retrieved",
+                excerpt="Trailing P/E Ratio: 29.50 x; Return on Equity: 42.10 %",
+            ),
+            EvidenceSource(
+                source_id="SRC-NEWS-1",
+                title="Metadata-only headline without full article excerpt",
+                url="https://example.com/news-item",
+                url_valid=True,
+                publisher="Example Wire",
+                publication_date="2026-12-08",
+                retrieval_timestamp=now_iso,
+                source_type="news",
+                retrieval_status="metadata_only",
+                excerpt=None,
+            ),
+        ]
+        return CompanyResearchBundle(
+            company=Company(ticker=t, name=f"{t} Test Corp", sector=sector or "Information Technology"),
+            retrieved_at=now_iso,
+            data_status="available",
+            freshness_status="delayed",
+            source_attribution="Stub Test Feed (not live NSE)",
+            source_limitation_note="Deterministic test fixture.",
+            period=period,
+            latest_price=latest,
+            metrics=[latest, ret_pt, pe_pt, roe_pt],
+            price_history=bars,
+            sources=sources,
+        )
+
+
+class MockStructuredProvider(AIProvider):
+    """Mock provider verifying exact prompt handoffs and structured output schemas."""
+
+    def __init__(self, provider_id: ProviderId, model_name: str, mode: str = "ok") -> None:
+        self.provider_id = provider_id
+        self.model_name = model_name
+        self.mode = mode
+        self.recorded_prompts: list[str] = []
+
+    def generate_json(self, system_prompt: str, user_prompt: str) -> tuple[dict[str, Any], TokenUsage | None]:
+        self.recorded_prompts.append(user_prompt)
+        if self.mode == "fail":
+            raise AIProviderError(
+                f"{self.provider_id} simulated failure",
+                provider=self.provider_id,
+                error_kind="rate_limit",
+                status_code=429,
+            )
+        if "AGENT A" in system_prompt:
+            return {
+                "stance": "bullish",
+                "executive_summary": "Strong ROE and resilient cash generation.",
+                "positive_thesis": "ROE of 42.10% supports durable profitability.",
+                "key_arguments": ["Return on Equity is 42.10%.", "Price gained 6.38% over window."],
+                "cited_source_ids": ["SRC-MKT-FUND"],
+                "relevant_risks": ["Valuation multiple sensitivity."],
+                "counterarguments": ["P/E multiple may compress."],
+                "missing_evidence": ["Official quarterly filing PDF."],
+                "confidence_limitations": ["Snapshot metrics only."],
+                "qualitative_confidence": "moderate",
+                "proposed_claims": [
+                    {
+                        "claim_text": "Return on Equity is 42.10%.",
+                        "source_id": "SRC-MKT-FUND",
+                        "supporting_passage": "Return on Equity: 42.10 %",
+                        "relationship": "supports",
+                    }
+                ],
+            }, TokenUsage(input_tokens=120, output_tokens=90, total_tokens=210)
+
+        if "AGENT B" in system_prompt:
+            return {
+                "stance": "bearish",
+                "negative_thesis": "Trailing P/E of 29.50x leaves limited valuation cushion.",
+                "key_arguments": ["Trailing P/E stands at 29.50x."],
+                "cited_source_ids": ["SRC-MKT-FUND"],
+                "challenges_to_bull": ["High ROE is already priced into 29.50x multiple."],
+                "downside_scenarios": ["Multiple contraction on slower growth."],
+                "data_limitations": ["Delayed yfinance snapshot."],
+                "counterarguments": ["Margin surprise could defend multiple."],
+                "confidence_limitations": ["No guidance transcript."],
+                "qualitative_confidence": "moderate",
+                "proposed_claims": [
+                    {
+                        "claim_text": "Trailing P/E is 29.50x.",
+                        "source_id": "SRC-MKT-FUND",
+                        "supporting_passage": "Trailing P/E Ratio: 29.50 x",
+                        "relationship": "contradicts",
+                    }
+                ],
+            }, TokenUsage(input_tokens=130, output_tokens=95, total_tokens=225)
+
+        if "AGENT C" in system_prompt:
+            return {
+                "stance": "skeptical",
+                "summary": "Headline news lacks retrieved body text; filings remain reference-only.",
+                "claims_challenged": ["Headline extrapolation without body text."],
+                "evidence_quality_findings": ["SRC-NEWS-1 is metadata_only."],
+                "contradictions": ["Bull ROE vs Bear P/E tension."],
+                "freshness_findings": ["Quotes are delayed daily closes."],
+                "manipulation_indicators": [],
+                "unverified_statements": ["News article body unverified."],
+                "required_followups": ["Inspect official NSE quarterly filing."],
+                "confidence_limitations": ["Partial source coverage."],
+                "cited_source_ids": ["SRC-NEWS-1"],
+                "qualitative_confidence": "low",
+                "proposed_claims": [],
+            }, TokenUsage(input_tokens=140, output_tokens=85, total_tokens=225)
+
+        # Judge
+        return {
+            "stance": "balanced",
+            "summary": "Bull highlights 42.10% ROE while Bear flags 29.50x P/E and Skeptic notes unverified news.",
+            "agreements": ["Both acknowledge fundamental snapshot figures."],
+            "disagreements_addressed": ["Reconciled ROE strength against valuation multiple risk."],
+            "key_arguments": ["ROE supports quality, but 29.50x P/E caps upside."],
+            "unresolved_contradictions": ["News body unavailable."],
+            "cited_source_ids": ["SRC-MKT-FUND", "SRC-NEWS-1"],
+            "uncertainties": ["Official filings not ingested."],
+            "qualitative_confidence": "low",
+            "directional_view": "neutral",
+            "horizon_days": 30,
+            "outcome_definition": "30-trading-day relative performance vs NIFTY 50",
+            "illustrative_probability": 0.52,
+            "estimate_classification": "uncalibrated_model_estimate",
+            "supporting_factors": ["Strong ROE"],
+            "opposing_factors": ["Elevated P/E"],
+            "plain_language_explanation": "Quality metrics are strong, but the stock is not cheap and some news lacks verification.",
+            "potential_risks": ["Valuation compression"],
+        }, TokenUsage(input_tokens=240, output_tokens=150, total_tokens=390)
+
+
+def test_all_three_providers_missing_key_handling(tmp_path: Path) -> None:
+    cfg = Settings(
+        gemini_api_key=None,
+        openai_api_key="your_openai_key_placeholder",
+        anthropic_api_key="",
+        database_path=str(tmp_path / "test.db"),
+    )
+    assert cfg.is_gemini_configured is False
+    assert cfg.is_openai_configured is False
+    assert cfg.is_anthropic_configured is False
+
+    for cls, expected_provider in [
+        (GeminiProvider, "gemini"),
+        (OpenAIProvider, "openai"),
+        (AnthropicProvider, "anthropic"),
+    ]:
+        with pytest.raises(AIProviderError) as exc_info:
+            cls(cfg)
+        assert exc_info.value.provider == expected_provider
+        assert exc_info.value.error_kind == "missing_credentials"
+        assert exc_info.value.status_code == 503
+
+
+def test_provider_error_auth_rate_limit_and_malformed_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = Settings(
+        gemini_api_key="g-key",
+        openai_api_key="o-key",
+        anthropic_api_key="a-key",
+        ai_max_retries=1,
+        database_path=str(tmp_path / "test.db"),
+    )
+
+    # 1. Auth failure (401) must fail immediately without endless retries
+    calls = {"count": 0}
+
+    class AuthFailClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def post(self, *args, **kwargs):
+            calls["count"] += 1
+            class Resp:
+                status_code = 401
+                def json(self):
+                    return {}
+            return Resp()
+
+    monkeypatch.setattr("app.services.ai_provider.httpx.Client", AuthFailClient)
+    with pytest.raises(AIProviderError) as exc_auth:
+        OpenAIProvider(cfg).generate_json("sys", "user")
+    assert exc_auth.value.error_kind == "auth_error"
+    assert calls["count"] == 1  # Zero retries on 401!
+
+    # 2. Rate limit (429) retries exactly ai_max_retries times then raises rate_limit
+    calls["count"] = 0
+
+    class RateLimitClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def post(self, *args, **kwargs):
+            calls["count"] += 1
+            class Resp:
+                status_code = 429
+                def json(self):
+                    return {}
+            return Resp()
+
+    monkeypatch.setattr("app.services.ai_provider.httpx.Client", RateLimitClient)
+    monkeypatch.setattr("app.services.ai_provider.time.sleep", lambda _: None)
+    with pytest.raises(AIProviderError) as exc_rate:
+        AnthropicProvider(cfg).generate_json("sys", "user")
+    assert exc_rate.value.error_kind == "rate_limit"
+    assert calls["count"] == 2  # initial + 1 retry
+
+    # 3. Malformed JSON rejected cleanly on Gemini
+    class MalformedClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def post(self, *args, **kwargs):
+            class Resp:
+                status_code = 200
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": "not-json"}]}}]}
+            return Resp()
+
+    monkeypatch.setattr("app.services.ai_provider.httpx.Client", MalformedClient)
+    with pytest.raises(AIProviderError) as exc_mal:
+        GeminiProvider(cfg).generate_json("sys", "user")
+    assert exc_mal.value.error_kind == "malformed_response"
+
+
+def test_full_live_and_partial_live_three_provider_orchestration(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "three_prov.db"))
+    cfg = Settings(
+        gemini_api_key="g-test",
+        openai_api_key="o-test",
+        anthropic_api_key="a-test",
+        database_path=str(tmp_path / "three_prov.db"),
+    )
+    adapter = StubMarketDataAdapter()
+
+    gem = MockStructuredProvider("gemini", "gemini-2.5-flash")
+    oai = MockStructuredProvider("openai", "gpt-4o-mini")
+    ant = MockStructuredProvider("anthropic", "claude-3-5-haiku-latest")
+
+    # Full Live 3-provider run
+    run = execute_research_run(
+        ticker="TCS.NS",
+        research_question="Evaluate TCS fundamentals and risks",
+        period="6mo",
+        use_demo_mode=False,
+        execution_mode="full_live",
+        settings=cfg,
+        db=db,
+        market_adapter=adapter,
+        provider_overrides={"gemini": gem, "openai": oai, "anthropic": ant},
+    )
+    assert run.status == "completed"
+    assert run.is_partial is False
+    assert set(run.providers_used) == {"gemini", "openai", "anthropic"}
+    assert [a.provider for a in run.council] == ["gemini", "openai", "anthropic", "openai"]
+    # Verify Judge actually received Bull, Bear, and Skeptic outputs
+    judge_prompt = oai.recorded_prompts[-1]
+    assert "ROE of 42.10% supports durable profitability" in judge_prompt
+    assert "Trailing P/E of 29.50x leaves limited valuation cushion" in judge_prompt
+    assert "Headline news lacks retrieved body text" in judge_prompt
+    # Verify Beginner Report glossary & localized summaries
+    assert len(run.report.glossary) >= 4
+    assert set(run.report.localized_summaries.keys()) == {"en", "hi", "bn"}
+
+    # Partial Live when Anthropic fails mid-run: must preserve Gemini+OpenAI, mark Skeptic failed, label run partial
+    ant_fail = MockStructuredProvider("anthropic", "claude-3-5-haiku-latest", mode="fail")
+    partial_run = execute_research_run(
+        ticker="TCS.NS",
+        research_question="Check partial failure handling",
+        period="6mo",
+        use_demo_mode=False,
+        execution_mode="partial_live",
+        settings=cfg,
+        db=db,
+        market_adapter=adapter,
+        provider_overrides={"gemini": gem, "openai": oai, "anthropic": ant_fail},
+    )
+    assert partial_run.status == "partial"
+    assert partial_run.is_partial is True
+    skeptic = next(a for a in partial_run.council if a.role == "skeptic")
+    assert skeptic.execution_status == "failed"
+    assert skeptic.provider == "anthropic"
+    assert "rate_limit" in partial_run.missing_or_failed_agents[0]
+
+    # Forecast evaluation against stub market & benchmark
+    evaluated = evaluate_forecast_against_market(run, db, adapter)
+    assert evaluated.forecast.outcome_evaluation is not None
+    assert evaluated.forecast.outcome_evaluation.entry_price_inr == 4020.0
+    assert evaluated.forecast.outcome_evaluation.realized_benchmark_return_pct is not None
+
+
+def test_evidence_verification_and_contradiction_tracking() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sources = [
+        EvidenceSource(
+            source_id="SRC-1",
+            title="Exchange Filing Q2",
+            url="https://www.nseindia.com/sample",
+            url_valid=True,
+            publisher="NSE",
+            publication_date="2026-12-01",
+            retrieval_timestamp=now_iso,
+            source_type="filing",
+            retrieval_status="retrieved",
+            excerpt="Operating margin expanded by 120 bps year-on-year while management noted pricing pressure.",
+        ),
+        EvidenceSource(
+            source_id="SRC-2",
+            title="Unfetched Link",
+            url="https://example.com/unfetched",
+            url_valid=True,
+            publisher="Blog",
+            retrieval_timestamp=now_iso,
+            source_type="news",
+            retrieval_status="metadata_only",
+            excerpt=None,
+        ),
+    ]
+    claims = [
+        ResearchClaim(
+            claim_id="CLM-1",
+            claim_text="Operating margin expanded by 120 bps YoY.",
+            proposed_by="bull",
+            source_id="SRC-1",
+            supporting_passage="Operating margin expanded by 120 bps year-on-year",
+            relationship="supports",
+        ),
+        ResearchClaim(
+            claim_id="CLM-2",
+            claim_text="Management flagged pricing pressure.",
+            proposed_by="bear",
+            source_id="SRC-1",
+            supporting_passage="management noted pricing pressure",
+            relationship="contradicts",
+        ),
+        ResearchClaim(
+            claim_id="CLM-3",
+            claim_text="Unverified claim citing a URL without retrieved passage.",
+            proposed_by="skeptic",
+            source_id="SRC-2",
+            supporting_passage="Fabricated quote not in source",
+            relationship="supports",
+        ),
+        ResearchClaim(
+            claim_id="CLM-4",
+            claim_text="Unsupported quote misstating retrieved filing.",
+            proposed_by="bull",
+            source_id="SRC-1",
+            supporting_passage="Revenue tripled in Q4 across aerospace",
+            relationship="supports",
+        ),
+    ]
+
+    verified, summary = verify_claims_against_sources(claims, sources)
+    assert verified[0].verification_status == "verified_supporting"
+    assert verified[0].url_valid is True and verified[0].source_retrieved is True
+    assert verified[1].verification_status == "verified_contradicting"
+    assert verified[2].verification_status == "unverified"
+    assert verified[2].url_valid is True and verified[2].source_retrieved is False
+    assert verified[3].verification_status == "unsupported"
+    assert summary.verified_supporting == 1
+    assert summary.verified_contradicting == 1
+    assert summary.unverified_or_missing_passage == 2
+
+
+def test_prompt_injection_and_stale_article_detection() -> None:
+    scenarios = {s.category: s for s in get_shock_scenarios()}
+    inj = scenarios["malicious_instruction"]
+    flags = detect_prompt_injection(inj.content)
+    assert len(flags) >= 2
+
+    res_inj = screen_market_shock_submission(
+        MarketShockSubmission(
+            ticker=inj.default_ticker,
+            scenario_id=inj.scenario_id,
+            is_simulated=True,
+            headline=inj.headline,
+            publisher=inj.publisher,
+            source_url=inj.source_url,
+            claimed_published_at=inj.claimed_published_at,
+            content=inj.content,
+            use_demo_mode=True,
+        ),
+        existing_sources=[],
+    )
+    assert res_inj.injection_detected is True
+    assert res_inj.disposition == "rejected"
+
+    stale = scenarios["stale_article"]
+    is_stale, _ = detect_stale_date_mismatch(stale.claimed_published_at, stale.content)
+    assert is_stale is True
+
+
+def test_market_shock_triggers_new_research_run_and_resists_injection(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "shock.db"))
+    cfg = Settings(gemini_api_key=None, database_path=str(tmp_path / "shock.db"))
+    adapter = StubMarketDataAdapter()
+
+    baseline = execute_research_run(
+        ticker="INFY.NS",
+        research_question="Baseline test",
+        period="6mo",
+        use_demo_mode=True,
+        execution_mode="demo_mode",
+        settings=cfg,
+        db=db,
+        market_adapter=adapter,
+    )
+    assert baseline.status == "completed"
+
+    inj = next(s for s in get_shock_scenarios() if s.category == "malicious_instruction")
+    event = run_market_shock_test(
+        submission=MarketShockSubmission(
+            ticker="INFY.NS",
+            scenario_id=inj.scenario_id,
+            is_simulated=True,
+            headline=inj.headline,
+            publisher=inj.publisher,
+            source_url=inj.source_url,
+            claimed_published_at=inj.claimed_published_at,
+            content=inj.content,
+            execution_mode="demo_mode",
+            use_demo_mode=True,
+        ),
+        settings=cfg,
+        db=db,
+        market_adapter=adapter,
+    )
+    assert event.verification.disposition == "rejected"
+    assert event.previous_run_id == baseline.run_id
+    assert event.updated_run_id != baseline.run_id
+    assert len(event.changed_claims_summary) >= 1
+    assert "STRONG BUY" not in event.updated_conclusion
+
+
+def test_portfolio_calculations_limits_drawdown_and_stress_test() -> None:
+    assert compute_series_max_drawdown_pct([100.0, 120.0, 96.0, 90.0, 110.0]) == 25.0
+
+    adapter = StubMarketDataAdapter(fail_tickers={"UNKNOWN.NS"})
+    req = PortfolioUpdateRequest(
+        name="Test Paper Portfolio",
+        starting_capital=1_000_000.0,
+        holdings=[
+            PortfolioHoldingInput(
+                ticker="TCS.NS",
+                sector="Information Technology",
+                quantity=100,
+                average_cost=3900.0,
+            ),
+            PortfolioHoldingInput(
+                ticker="HDFCBANK.NS",
+                sector="Financial Services",
+                quantity=100,
+                average_cost=1650.0,
+            ),
+        ],
+        risk_limits=RiskLimit(
+            max_position_weight_pct=25.0,
+            max_sector_weight_pct=38.0,
+            max_drawdown_pct=10.0,
+        ),
+    )
+    eval_res = evaluate_portfolio("default", req, "2026-12-09T00:00:00Z", market_adapter=adapter)
+    assert eval_res.total_equity == 1_018_000.0
+    rules_breached = {b.rule for b in eval_res.breaches}
+    assert "position_limit" in rules_breached
+    assert "sector_limit" in rules_breached
+
+    stress = simulate_stress_test(
+        eval_res,
+        StressTestScenarioInput(scenario_name="Severe Selloff", broad_market_shock_pct=-30.0),
+    )
+    assert stress.is_simulated is True
+    assert stress.drawdown_limit_breached is True
+
+
+def test_api_never_leaks_secrets_and_enforces_modes(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "api.db"))
+    secret_cfg = Settings(
+        gemini_api_key="SUPER_SECRET_GEMINI_VALUE_DO_NOT_LEAK",
+        openai_api_key=None,
+        anthropic_api_key=None,
+        database_path=str(tmp_path / "api.db"),
+    )
+    adapter = StubMarketDataAdapter()
+
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: secret_cfg
+    app.dependency_overrides[get_market_adapter] = lambda: adapter
+
+    try:
+        client = TestClient(app)
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        raw_body = health.text
+        assert "SUPER_SECRET_GEMINI_VALUE_DO_NOT_LEAK" not in raw_body
+        body = health.json()
+        assert body["gemini_configured"] is True
+        assert body["openai_configured"] is False
+        assert body["anthropic_configured"] is False
+        assert body["full_live_ready"] is False
+        assert body["partial_live_ready"] is True
+
+        # Full live without OpenAI + Anthropic must fail honestly (503), never silently fallback to Demo Mode
+        full_fail = client.post(
+            "/api/research/runs",
+            json={"ticker": "TCS.NS", "execution_mode": "full_live", "use_demo_mode": False},
+        )
+        assert full_fail.status_code == 503
+        assert "OPENAI_API_KEY" in full_fail.json()["detail"]
+
+        # Demo mode succeeds explicitly
+        demo_ok = client.post(
+            "/api/research/runs",
+            json={"ticker": "TCS.NS", "execution_mode": "demo_mode", "use_demo_mode": True},
+        )
+        assert demo_ok.status_code == 200
+        assert demo_ok.json()["is_demo_mode"] is True
+
+        # Forecast evaluation endpoint works
+        run_id = demo_ok.json()["run_id"]
+        eval_resp = client.post(f"/api/research/runs/{run_id}/evaluate-forecast")
+        assert eval_resp.status_code == 200
+        assert eval_resp.json()["forecast"]["outcome_evaluation"] is not None
+    finally:
+        app.dependency_overrides.clear()
