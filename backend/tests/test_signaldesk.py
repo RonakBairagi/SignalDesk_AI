@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import anthropic
 import httpx
+import openai
 import pytest
 from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
 
 from app.config import Settings
 from app.database import Database
@@ -44,7 +49,11 @@ from app.services.evidence_engine import (
     screen_market_shock_submission,
     verify_claims_against_sources,
 )
-from app.services.market_data import MarketDataAdapter, normalize_ticker
+from app.services.market_data import (
+    MarketDataAdapter,
+    configure_yfinance_cache,
+    normalize_ticker,
+)
 from app.services.market_shock import get_shock_scenarios, run_market_shock_test
 from app.services.portfolio import (
     compute_series_max_drawdown_pct,
@@ -329,6 +338,11 @@ def test_all_three_providers_missing_key_handling(tmp_path: Path) -> None:
         assert exc_info.value.status_code == 503
 
 
+def _dummy_httpx_response(status_code: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> httpx.Response:
+    req = httpx.Request("POST", "https://api.example.com/v1/test")
+    return httpx.Response(status_code=status_code, json=body, headers=headers or {}, request=req)
+
+
 def test_provider_error_auth_rate_limit_and_malformed_handling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -336,78 +350,160 @@ def test_provider_error_auth_rate_limit_and_malformed_handling(
         gemini_api_key="g-key",
         openai_api_key="o-key",
         anthropic_api_key="a-key",
-        ai_max_retries=1,
+        ai_max_retries=2,
         database_path=str(tmp_path / "test.db"),
     )
 
-    # 1. Auth failure (401) must fail immediately without endless retries
+    # 1. OpenAI Auth failure (401) must fail immediately with 0 retries
     calls = {"count": 0}
+    oai_prov = OpenAIProvider(cfg)
 
-    class AuthFailClient:
-        def __init__(self, *args, **kwargs):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def post(self, *args, **kwargs):
-            calls["count"] += 1
-            class Resp:
-                status_code = 401
-                def json(self):
-                    return {}
-            return Resp()
+    def oai_auth_fail(**kwargs):
+        calls["count"] += 1
+        resp = _dummy_httpx_response(401, {"error": {"message": "Incorrect API key", "code": "invalid_api_key"}})
+        raise openai.AuthenticationError("auth fail", response=resp, body=resp.json())
 
-    monkeypatch.setattr("app.services.ai_provider.httpx.Client", AuthFailClient)
+    monkeypatch.setattr(oai_prov._client.chat.completions, "create", oai_auth_fail)
     with pytest.raises(AIProviderError) as exc_auth:
-        OpenAIProvider(cfg).generate_json("sys", "user")
+        oai_prov.generate_json("sys", "user")
     assert exc_auth.value.error_kind == "auth_error"
-    assert calls["count"] == 1  # Zero retries on 401!
+    assert calls["count"] == 1
 
-    # 2. Rate limit (429) retries exactly ai_max_retries times then raises rate_limit
+    # 2. OpenAI 429 insufficient_quota MUST NOT retry (0 retries -> prevents retry storm!)
     calls["count"] = 0
 
-    class RateLimitClient:
-        def __init__(self, *args, **kwargs):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def post(self, *args, **kwargs):
-            calls["count"] += 1
-            class Resp:
-                status_code = 429
-                def json(self):
-                    return {}
-            return Resp()
+    def oai_quota_fail(**kwargs):
+        calls["count"] += 1
+        resp = _dummy_httpx_response(
+            429,
+            {"error": {"message": "You exceeded your current quota", "type": "insufficient_quota", "code": "insufficient_quota"}},
+        )
+        raise openai.RateLimitError("quota exhausted", response=resp, body=resp.json())
 
-    monkeypatch.setattr("app.services.ai_provider.httpx.Client", RateLimitClient)
+    monkeypatch.setattr(oai_prov._client.chat.completions, "create", oai_quota_fail)
+    with pytest.raises(AIProviderError) as exc_quota:
+        oai_prov.generate_json("sys", "user")
+    assert exc_quota.value.error_kind == "quota_exhausted"
+    assert exc_quota.value.recoverable is False
+    assert calls["count"] == 1
+
+    # 3. OpenAI 429 transient rate_limit_exceeded retries bounded & honors Retry-After, and gpt-5 omits temperature
+    calls["count"] = 0
+    seen_kwargs: list[dict[str, Any]] = []
+    cfg_gpt5 = cfg.model_copy(update={"openai_model": "gpt-5-mini"})
+    oai_gpt5 = OpenAIProvider(cfg_gpt5)
+
+    def oai_transient_then_ok(**kwargs):
+        calls["count"] += 1
+        seen_kwargs.append(kwargs)
+        if calls["count"] == 1:
+            resp = _dummy_httpx_response(
+                429,
+                {"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}},
+                headers={"Retry-After": "0.1"},
+            )
+            raise openai.RateLimitError("rate limit", response=resp, body=resp.json())
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
     monkeypatch.setattr("app.services.ai_provider.time.sleep", lambda _: None)
-    with pytest.raises(AIProviderError) as exc_rate:
-        AnthropicProvider(cfg).generate_json("sys", "user")
-    assert exc_rate.value.error_kind == "rate_limit"
-    assert calls["count"] == 2  # initial + 1 retry
+    monkeypatch.setattr(oai_gpt5._client.chat.completions, "create", oai_transient_then_ok)
+    parsed_oai, usage_oai = oai_gpt5.generate_json("sys", "user")
+    assert parsed_oai == {"ok": True}
+    assert usage_oai and usage_oai.total_tokens == 15
+    assert calls["count"] == 2
+    assert "temperature" not in seen_kwargs[0]
+    assert "max_completion_tokens" in seen_kwargs[0]
 
-    # 3. Malformed JSON rejected cleanly on Gemini
-    class MalformedClient:
-        def __init__(self, *args, **kwargs):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def post(self, *args, **kwargs):
-            class Resp:
-                status_code = 200
-                def json(self):
-                    return {"candidates": [{"content": {"parts": [{"text": "not-json"}]}}]}
-            return Resp()
+    # 4. Anthropic 400 BadRequestError (invalid request vs credit balance) fails with 0 retries and clear code
+    ant_prov = AnthropicProvider(cfg)
+    calls["count"] = 0
 
-    monkeypatch.setattr("app.services.ai_provider.httpx.Client", MalformedClient)
+    def ant_bad_req(**kwargs):
+        calls["count"] += 1
+        resp = _dummy_httpx_response(
+            400,
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}},
+        )
+        raise anthropic.BadRequestError("bad req", response=resp, body=resp.json())
+
+    monkeypatch.setattr(ant_prov._client.messages, "create", ant_bad_req)
+    with pytest.raises(AIProviderError) as exc_ant_credit:
+        ant_prov.generate_json("sys", "user")
+    assert exc_ant_credit.value.error_kind == "quota_exhausted"
+    assert exc_ant_credit.value.error_code == "credit_balance_low"
+    assert calls["count"] == 1
+
+    # Anthropic 400 invalid field + Anthropic success
+    def ant_invalid_field(**kwargs):
+        resp = _dummy_httpx_response(
+            400,
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: must be >= 1"}},
+        )
+        raise anthropic.BadRequestError("bad req", response=resp, body=resp.json())
+
+    monkeypatch.setattr(ant_prov._client.messages, "create", ant_invalid_field)
+    with pytest.raises(AIProviderError) as exc_ant_inv:
+        ant_prov.generate_json("sys", "user")
+    assert exc_ant_inv.value.error_kind == "invalid_request"
+    assert "max_tokens" in str(exc_ant_inv.value)
+
+    def ant_ok(**kwargs):
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text='```json\n{"claude": "ok"}\n```')],
+            usage=SimpleNamespace(input_tokens=11, output_tokens=7),
+        )
+
+    monkeypatch.setattr(ant_prov._client.messages, "create", ant_ok)
+    parsed_ant, usage_ant = ant_prov.generate_json("sys", "user")
+    assert parsed_ant == {"claude": "ok"}
+    assert usage_ant and usage_ant.total_tokens == 18
+
+    # 5. Gemini malformed JSON, safety block, and successful response
+    gem_prov = GeminiProvider(cfg)
+    monkeypatch.setattr(
+        gem_prov._client.models,
+        "generate_content",
+        lambda **kwargs: SimpleNamespace(
+            prompt_feedback=None,
+            candidates=[SimpleNamespace(finish_reason="STOP", content=SimpleNamespace(parts=[]))],
+            text="not-json",
+            usage_metadata=None,
+        ),
+    )
     with pytest.raises(AIProviderError) as exc_mal:
-        GeminiProvider(cfg).generate_json("sys", "user")
+        gem_prov.generate_json("sys", "user")
     assert exc_mal.value.error_kind == "malformed_response"
+
+    monkeypatch.setattr(
+        gem_prov._client.models,
+        "generate_content",
+        lambda **kwargs: SimpleNamespace(
+            prompt_feedback=SimpleNamespace(block_reason="SAFETY"),
+            candidates=[],
+            text="",
+            usage_metadata=None,
+        ),
+    )
+    with pytest.raises(AIProviderError) as exc_safety:
+        gem_prov.generate_json("sys", "user")
+    assert exc_safety.value.error_kind == "safety_blocked"
+
+    monkeypatch.setattr(
+        gem_prov._client.models,
+        "generate_content",
+        lambda **kwargs: SimpleNamespace(
+            prompt_feedback=None,
+            candidates=[SimpleNamespace(finish_reason="STOP", content=SimpleNamespace(parts=[]))],
+            text='{"gemini": "ok"}',
+            usage_metadata=SimpleNamespace(prompt_token_count=9, candidates_token_count=4, total_token_count=13),
+        ),
+    )
+    parsed_gem, usage_gem = gem_prov.generate_json("sys", "user")
+    assert parsed_gem == {"gemini": "ok"}
+    assert usage_gem and usage_gem.total_tokens == 13
 
 
 def test_full_live_and_partial_live_three_provider_orchestration(tmp_path: Path) -> None:
@@ -450,7 +546,7 @@ def test_full_live_and_partial_live_three_provider_orchestration(tmp_path: Path)
     assert set(run.report.localized_summaries.keys()) == {"en", "hi", "bn"}
 
     # Partial Live when Anthropic fails mid-run: must preserve Gemini+OpenAI, mark Skeptic failed, label run partial
-    ant_fail = MockStructuredProvider("anthropic", "claude-3-5-haiku-latest", mode="fail")
+    ant_fail = MockStructuredProvider("anthropic", "claude-haiku-4-5", mode="fail")
     partial_run = execute_research_run(
         ticker="TCS.NS",
         research_question="Check partial failure handling",
@@ -468,6 +564,84 @@ def test_full_live_and_partial_live_three_provider_orchestration(tmp_path: Path)
     assert skeptic.execution_status == "failed"
     assert skeptic.provider == "anthropic"
     assert "rate_limit" in partial_run.missing_or_failed_agents[0]
+
+    # When OpenAI fails with non-recoverable quota_exhausted in Bear, Judge must NOT make a duplicate OpenAI call
+    class QuotaOpenAI(AIProvider):
+        provider_id: ProviderId = "openai"
+        model_name = "gpt-4o-mini"
+        calls = 0
+
+        def generate_json(self, system_prompt: str, user_prompt: str):
+            self.calls += 1
+            raise AIProviderError(
+                "OpenAI quota exhausted",
+                provider="openai",
+                error_kind="quota_exhausted",
+                status_code=429,
+                recoverable=False,
+            )
+
+    oai_quota = QuotaOpenAI()
+    iso_run = execute_research_run(
+        ticker="TCS.NS",
+        research_question="Check OpenAI quota failure isolation",
+        period="6mo",
+        use_demo_mode=False,
+        execution_mode="full_live",
+        settings=cfg,
+        db=db,
+        market_adapter=adapter,
+        provider_overrides={"gemini": gem, "openai": oai_quota, "anthropic": ant},
+    )
+    assert oai_quota.calls == 1  # Skipped duplicate Judge call!
+    assert iso_run.status == "partial"
+    assert iso_run.is_partial is True
+    assert next(a for a in iso_run.council if a.role == "bull").execution_status == "succeeded"
+    assert next(a for a in iso_run.council if a.role == "skeptic").execution_status == "succeeded"
+    assert next(a for a in iso_run.council if a.role == "judge").execution_status == "failed"
+    assert iso_run.forecast.directional_view == "insufficient_evidence"
+
+    # All agents failing raises clear AIProviderError with per-provider breakdown
+    gem_fail = MockStructuredProvider("gemini", "gemini-2.5-flash", mode="fail")
+    with pytest.raises(AIProviderError) as all_fail_exc:
+        execute_research_run(
+            ticker="TCS.NS",
+            research_question="All fail check",
+            period="6mo",
+            use_demo_mode=False,
+            execution_mode="full_live",
+            settings=cfg,
+            db=db,
+            market_adapter=adapter,
+            provider_overrides={"gemini": gem_fail, "openai": oai_quota, "anthropic": ant_fail},
+        )
+    assert all_fail_exc.value.error_kind == "all_agents_failed"
+    assert "bull(gemini)" in str(all_fail_exc.value)
+    assert "bear(openai)" in str(all_fail_exc.value)
+    assert "skeptic(anthropic)" in str(all_fail_exc.value)
+
+    # Database persistence error does not discard valid completed run
+    def broken_save(_run):
+        raise sqlite3.OperationalError("readonly database")
+
+    db_broken = Database(str(tmp_path / "broken_save.db"))
+    db_broken.save_research_run = broken_save  # type: ignore[method-assign]
+    resilient_run = execute_research_run(
+        ticker="TCS.NS",
+        research_question="DB error resilience",
+        period="6mo",
+        use_demo_mode=True,
+        execution_mode="demo_mode",
+        settings=cfg,
+        db=db_broken,
+        market_adapter=adapter,
+    )
+    assert resilient_run.status == "completed"
+    assert any("Database persistence warning" in n for n in resilient_run.verification_summary.audit_notes)
+
+    # yfinance writable cache helper returns a valid writable path
+    cache_dir = configure_yfinance_cache()
+    assert cache_dir is not None and Path(cache_dir).is_dir()
 
     # Forecast evaluation against stub market & benchmark
     evaluated = evaluate_forecast_against_market(run, db, adapter)
@@ -751,16 +925,22 @@ def test_provider_connection_verification_states_and_caching(
                     status_code = 200
                 return R200()
             if "api.openai.com" in url:
-                class R401:
-                    status_code = 401
-                return R401()
-            raise httpx.TimeoutException("simulated timeout")
+                class R429Quota:
+                    status_code = 429
+                    def json(self):
+                        return {"error": {"code": "insufficient_quota", "message": "You exceeded your current quota"}}
+                return R429Quota()
+            class R404:
+                status_code = 404
+                def json(self):
+                    return {"error": {"type": "not_found_error", "message": "model not found"}}
+            return R404()
 
     monkeypatch.setattr("app.services.ai_provider.httpx.Client", ProbeClient)
     probed = {p.provider: p for p in get_provider_statuses(cfg, run_live_probe=True)}
     assert probed["gemini"].status == "connected" and probed["gemini"].verified is True
-    assert probed["openai"].status == "auth_failed" and probed["openai"].verified is False
-    assert probed["anthropic"].status == "timed_out" and probed["anthropic"].verified is False
+    assert probed["openai"].status == "quota_exhausted" and probed["openai"].verified is False
+    assert probed["anthropic"].status == "model_unavailable" and probed["anthropic"].verified is False
 
     # Subsequent status call hits TTL cache
     cached = {p.provider: p for p in get_provider_statuses(cfg, run_live_probe=False)}

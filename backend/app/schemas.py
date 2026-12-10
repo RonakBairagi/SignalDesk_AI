@@ -29,8 +29,10 @@ ProviderState = Literal[
     "configured_unverified",
     "connected",
     "auth_failed",
+    "invalid_request",
     "model_unavailable",
     "rate_limited",
+    "quota_exhausted",
     "unavailable",
     "timed_out",
     "configured",
@@ -447,6 +449,7 @@ class ProviderStatusItem(BaseModel):
     model: str
     setup_url: str
     diagnostic_message: str = ""
+    error_code: str | None = None
     last_checked_at: str | None = None
     latency_ms: int | None = None
     cached: bool = False

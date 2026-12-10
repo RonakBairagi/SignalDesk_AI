@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -36,6 +38,8 @@ from .ai_provider import (
 )
 from .evidence_engine import verify_claims_against_sources
 from .market_data import MarketDataAdapter
+
+logger = logging.getLogger(__name__)
 
 EDUCATIONAL_DISCLAIMER = (
     "Educational Research Only: SignalDesk AI is an educational research platform and paper-portfolio simulator. "
@@ -272,6 +276,7 @@ def execute_research_run(
             ("bear", "openai", run_bear_agent),
             ("skeptic", "anthropic", run_skeptic_agent),
         ]
+        failed_non_recoverable: dict[ProviderId, AIProviderError] = {}
 
         for role, pid, runner in role_plan:
             prov, init_err, model_id = _get_provider(pid)
@@ -289,6 +294,8 @@ def execute_research_run(
                     providers_used.append(pid)
             except AIProviderError as exc:
                 missing_or_failed.append(f"{role} ({pid}: {exc.error_kind})")
+                if not exc.recoverable:
+                    failed_non_recoverable[pid] = exc
                 prior_analyses.append(
                     _missing_agent_stub(role, pid, model_id, str(exc), "failed")
                 )
@@ -307,14 +314,42 @@ def execute_research_run(
         openai_prov, openai_err, openai_model = _get_provider("openai")
 
         if not succeeded_analysts:
+            breakdown = "; ".join(
+                f"{a.role}({a.provider}): {a.error_detail or a.execution_status}" for a in prior_analyses
+            )
             raise AIProviderError(
-                "All analyst agents failed or lacked credentials; no research synthesis could be completed.",
+                f"All analyst agents failed or lacked credentials; no synthesis possible. Details: {breakdown}",
                 provider="openai",
                 error_kind="all_agents_failed",
                 status_code=503,
             )
 
-        if openai_prov is None:
+        if "openai" in failed_non_recoverable:
+            prior_err = failed_non_recoverable["openai"]
+            missing_or_failed.append(f"judge (openai: {prior_err.error_kind})")
+            judge_analysis = _missing_agent_stub(
+                "judge",
+                "openai",
+                openai_model,
+                f"Skipped Judge call because OpenAI already failed ({prior_err.error_kind}): {prior_err}",
+                "failed",
+            )
+            forecast = Forecast(
+                outcome_definition=f"30-trading-day outlook for {bundle.company.ticker} vs NIFTY 50",
+                benchmark="NIFTY 50",
+                horizon_days=30,
+                directional_view="insufficient_evidence",
+                model_qualitative_confidence="insufficient",
+                illustrative_probability=None,
+                estimate_classification="insufficient_evidence",
+                calibration_note=f"Judge synthesis skipped after OpenAI failure ({prior_err.error_kind}).",
+            )
+            plain_explanation = (
+                f"Partial analyst output was gathered from {', '.join(a.title for a in succeeded_analysts)}, "
+                f"but OpenAI Judge could not synthesize because OpenAI failed ({prior_err.error_kind})."
+            )
+            potential_risks = [str(prior_err)]
+        elif openai_prov is None:
             missing_or_failed.append("judge (openai: missing_credentials)")
             judge_analysis = _missing_agent_stub(
                 "judge",
@@ -494,7 +529,13 @@ def execute_research_run(
         report=report,
         shock_event_id=shock_event_id,
     )
-    db.save_research_run(run)
+    try:
+        db.save_research_run(run)
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("persistence_error run_id=%s error=%s", run.run_id, type(exc).__name__)
+        run.verification_summary.audit_notes.append(
+            "Database persistence warning: research run completed in memory but could not be saved locally."
+        )
     return run
 
 

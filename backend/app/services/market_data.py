@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -194,6 +197,25 @@ class MarketDataAdapter(ABC):
         raise NotImplementedError
 
 
+def configure_yfinance_cache() -> str | None:
+    """Point yfinance TzCache/CookieCache/ISINCache to a writable temp folder for serverless runtimes."""
+    candidates = []
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        candidates.append("/tmp/py-yfinance")
+    candidates.append(str(Path(tempfile.gettempdir()) / "py-yfinance"))
+
+    for path_str in candidates:
+        try:
+            Path(path_str).mkdir(parents=True, exist_ok=True)
+            if os.access(path_str, os.W_OK):
+                if hasattr(yf, "set_cache_location"):
+                    yf.set_cache_location(path_str)
+                return path_str
+        except OSError:
+            continue
+    return None
+
+
 class YFinanceMarketDataAdapter(MarketDataAdapter):
     """Market data adapter backed by Yahoo Finance via yfinance."""
 
@@ -202,6 +224,7 @@ class YFinanceMarketDataAdapter(MarketDataAdapter):
     def __init__(self, cache_ttl_seconds: int = 120) -> None:
         self.cache_ttl_seconds = cache_ttl_seconds
         self._cache: dict[tuple[str, str], tuple[float, CompanyResearchBundle]] = {}
+        self.yfinance_cache_dir = configure_yfinance_cache()
 
     def get_supported_companies(self) -> list[Company]:
         return list(SUPPORTED_COMPANIES)
