@@ -114,6 +114,18 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  submitTransaction: (payload: {
+    ticker: string;
+    side: 'BUY' | 'SELL';
+    quantity: number;
+    price: number;
+    sector?: string;
+    note?: string;
+  }) =>
+    requestJson<PortfolioEvaluation>('/api/portfolio/transactions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   runStressTest: (payload: {
     scenario_name: string;
     broad_market_shock_pct: number;

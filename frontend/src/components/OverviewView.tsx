@@ -17,7 +17,7 @@ interface OverviewViewProps {
   executionMode: ExecutionMode;
   onStartResearch: (question: string) => void;
   onSelectRun: (run: ResearchRun) => void;
-  onNavigate: (tab: 'company' | 'council' | 'evidence' | 'shock' | 'portfolio' | 'report') => void;
+  onNavigate: (tab: 'company' | 'council' | 'forecast' | 'evidence' | 'shock' | 'portfolio' | 'report') => void;
   onRetryMarketData: () => void;
   onOpenProviderSettings: () => void;
 }

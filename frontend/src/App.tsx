@@ -5,24 +5,27 @@ import {
   Briefcase,
   Building2,
   FileSearch,
+  History,
   LayoutDashboard,
   Moon,
   Scale,
   Server,
   ShieldAlert,
   Sun,
+  TrendingUp,
 } from 'lucide-react';
-import { api } from './api';
+import { api, formatTimestamp } from './api';
 import { AmbientBackground } from './components/AmbientBackground';
 import { CompanyResearchView } from './components/CompanyResearchView';
 import { CouncilView } from './components/CouncilView';
 import { EvidenceView } from './components/EvidenceView';
+import { ForecastView } from './components/ForecastView';
 import { OverviewView } from './components/OverviewView';
 import { PortfolioView } from './components/PortfolioView';
 import { ProviderSettingsModal } from './components/ProviderSettingsModal';
 import { ReportView } from './components/ReportView';
 import { ShockLabView } from './components/ShockLabView';
-import { ProviderStateBadge } from './components/StatusBadges';
+import { ModeBadge, ProviderStateBadge } from './components/StatusBadges';
 import type {
   Company,
   CompanyResearchBundle,
@@ -30,6 +33,7 @@ import type {
   MarketShockEvent,
   PortfolioEvaluation,
   PortfolioHoldingInput,
+  PortfolioTransactionInput,
   ResearchRun,
   RiskLimit,
   ShockScenarioTemplate,
@@ -37,16 +41,27 @@ import type {
   SystemStatus,
 } from './types';
 
-type TabKey = 'overview' | 'company' | 'council' | 'evidence' | 'shock' | 'portfolio' | 'report';
+type TabKey =
+  | 'overview'
+  | 'company'
+  | 'council'
+  | 'forecast'
+  | 'evidence'
+  | 'shock'
+  | 'portfolio'
+  | 'report'
+  | 'history';
 
 const NAV_ITEMS: { key: TabKey; label: string; icon: typeof LayoutDashboard }[] = [
   { key: 'overview', label: 'Research Overview', icon: LayoutDashboard },
   { key: 'company', label: 'Company Research', icon: Building2 },
   { key: 'council', label: 'Agent Council', icon: Scale },
+  { key: 'forecast', label: 'Forecasting', icon: TrendingUp },
   { key: 'evidence', label: 'Evidence Explorer', icon: FileSearch },
   { key: 'shock', label: 'Trust & Shock Lab', icon: ShieldAlert },
   { key: 'portfolio', label: 'Paper Portfolio', icon: Briefcase },
   { key: 'report', label: 'Beginner Report', icon: BookOpen },
+  { key: 'history', label: 'Research History', icon: History },
 ];
 
 export function App() {
@@ -305,6 +320,19 @@ export function App() {
     }
   };
 
+  const handleSubmitTransaction = async (payload: PortfolioTransactionInput) => {
+    setPortfolioSaving(true);
+    setPortfolioError(null);
+    try {
+      const next = await api.submitTransaction(payload);
+      setPortfolioEval(next);
+    } catch (err) {
+      setPortfolioError(err instanceof Error ? err.message : 'Failed to record simulated transaction.');
+    } finally {
+      setPortfolioSaving(false);
+    }
+  };
+
   const handleRunStressTest = async (payload: {
     scenario_name: string;
     broad_market_shock_pct: number;
@@ -553,6 +581,18 @@ export function App() {
                 />
               )}
 
+              {activeTab === 'forecast' && (
+                <ForecastView
+                  currentRun={currentRun}
+                  recentRuns={recentRuns}
+                  onSelectRun={(r) => {
+                    setCurrentRun(r);
+                    setSelectedTicker(r.ticker);
+                  }}
+                  onEvaluateForecast={handleEvaluateForecast}
+                />
+              )}
+
               {activeTab === 'evidence' && (
                 <EvidenceView currentRun={currentRun} highlightedSourceId={highlightedSourceId} />
               )}
@@ -578,11 +618,100 @@ export function App() {
                   saving={portfolioSaving}
                   error={portfolioError}
                   onSavePortfolio={handleSavePortfolio}
+                  onSubmitTransaction={handleSubmitTransaction}
                   onRunStressTest={handleRunStressTest}
                 />
               )}
 
               {activeTab === 'report' && <ReportView currentRun={currentRun} />}
+
+              {activeTab === 'history' && (
+                <div className="card">
+                  <div className="card-header">
+                    <div>
+                      <h1 className="section-title">Stored Research History ({recentRuns.length})</h1>
+                      <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+                        Compare prior multi-agent runs, execution modes, verification outcomes, and directional forecasts.
+                      </p>
+                    </div>
+                  </div>
+                  {recentRuns.length === 0 ? (
+                    <p className="muted" style={{ fontSize: 13 }}>
+                      No stored runs yet. Start an analysis from Research Overview to record your first run.
+                    </p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Run ID</th>
+                            <th>Ticker</th>
+                            <th>Mode</th>
+                            <th>Consensus</th>
+                            <th>Forecast</th>
+                            <th className="num">Verified Claims</th>
+                            <th>Timestamp</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {recentRuns.map((run) => (
+                            <tr
+                              key={run.run_id}
+                              style={{
+                                background:
+                                  run.run_id === currentRun?.run_id ? 'var(--accent-soft)' : undefined,
+                              }}
+                            >
+                              <td className="mono">{run.run_id}</td>
+                              <td className="mono" style={{ fontWeight: 600 }}>
+                                {run.ticker}
+                              </td>
+                              <td>
+                                <ModeBadge
+                                  mode={run.mode}
+                                  isDemo={run.is_demo_mode}
+                                  isPartial={run.is_partial}
+                                />
+                              </td>
+                              <td style={{ textTransform: 'capitalize' }}>
+                                {(
+                                  run.council.find((a) => a.role === 'judge')?.stance ??
+                                  'unavailable'
+                                ).replace(/_/g, ' ')}
+                              </td>
+                              <td style={{ textTransform: 'capitalize' }}>
+                                {run.forecast.directional_view.replace(/_/g, ' ')} (
+                                {run.forecast.horizon_days}d)
+                              </td>
+                              <td className="num mono">
+                                {run.verification_summary.verified_supporting}/
+                                {run.verification_summary.total_claims}
+                              </td>
+                              <td className="muted" style={{ fontSize: 11 }}>
+                                {formatTimestamp(run.created_at)}
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => {
+                                    setCurrentRun(run);
+                                    setSelectedTicker(run.ticker);
+                                    setActiveTab('council');
+                                  }}
+                                >
+                                  Inspect
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </main>
         </div>

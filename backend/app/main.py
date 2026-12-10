@@ -19,6 +19,7 @@ from .schemas import (
     MarketShockEvent,
     MarketShockSubmission,
     PortfolioEvaluation,
+    PortfolioTransactionInput,
     PortfolioUpdateRequest,
     ProviderStatusItem,
     ResearchRun,
@@ -32,9 +33,10 @@ from .services.ai_provider import AIProviderError, get_provider_statuses
 from .services.council import evaluate_forecast_against_market, execute_research_run
 from .services.market_data import MarketDataAdapter, YFinanceMarketDataAdapter, normalize_ticker
 from .services.market_shock import get_shock_scenarios, run_market_shock_test
-from .services.portfolio import evaluate_portfolio, simulate_stress_test
+from .services.portfolio import evaluate_portfolio, execute_portfolio_transaction, simulate_stress_test
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="SignalDesk AI API",
@@ -234,7 +236,10 @@ def list_runs(
     limit: int = Query(default=20, ge=1, le=50),
     db: Database = Depends(get_db),
 ) -> list[ResearchRun]:
-    normalized = normalize_ticker(ticker) if ticker else None
+    try:
+        normalized = normalize_ticker(ticker) if ticker else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return db.list_research_runs(ticker=normalized, limit=limit)
 
 
@@ -279,7 +284,10 @@ def list_shock_events(
     limit: int = Query(default=20, ge=1, le=50),
     db: Database = Depends(get_db),
 ) -> list[MarketShockEvent]:
-    normalized = normalize_ticker(ticker) if ticker else None
+    try:
+        normalized = normalize_ticker(ticker) if ticker else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return db.list_shock_events(ticker=normalized, limit=limit)
 
 
@@ -289,7 +297,10 @@ def get_portfolio_evaluation(
     adapter: MarketDataAdapter = Depends(get_market_adapter),
 ) -> PortfolioEvaluation:
     portfolio, updated_at = db.get_portfolio("default")
-    return evaluate_portfolio("default", portfolio, updated_at, market_adapter=adapter)
+    transactions = db.list_transactions("default")
+    return evaluate_portfolio(
+        "default", portfolio, updated_at, market_adapter=adapter, transactions=transactions
+    )
 
 
 @app.put("/api/portfolio", response_model=PortfolioEvaluation)
@@ -302,7 +313,33 @@ def update_portfolio_endpoint(
         for h in payload.holdings:
             normalize_ticker(h.ticker)
         updated_at = db.save_portfolio(payload, "default")
-        return evaluate_portfolio("default", payload, updated_at, market_adapter=adapter)
+        transactions = db.list_transactions("default")
+        return evaluate_portfolio(
+            "default", payload, updated_at, market_adapter=adapter, transactions=transactions
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/transactions", response_model=PortfolioEvaluation)
+def submit_portfolio_transaction(
+    payload: PortfolioTransactionInput,
+    db: Database = Depends(get_db),
+    adapter: MarketDataAdapter = Depends(get_market_adapter),
+) -> PortfolioEvaluation:
+    try:
+        portfolio, _ = db.get_portfolio("default")
+        updated_portfolio, tx_record = execute_portfolio_transaction(portfolio, payload)
+        db.save_transaction(tx_record)
+        updated_at = db.save_portfolio(updated_portfolio, "default")
+        transactions = db.list_transactions("default")
+        return evaluate_portfolio(
+            "default",
+            updated_portfolio,
+            updated_at,
+            market_adapter=adapter,
+            transactions=transactions,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -314,5 +351,8 @@ def run_portfolio_stress_test(
     adapter: MarketDataAdapter = Depends(get_market_adapter),
 ) -> StressTestResult:
     portfolio, updated_at = db.get_portfolio("default")
-    evaluation = evaluate_portfolio("default", portfolio, updated_at, market_adapter=adapter)
+    transactions = db.list_transactions("default")
+    evaluation = evaluate_portfolio(
+        "default", portfolio, updated_at, market_adapter=adapter, transactions=transactions
+    )
     return simulate_stress_test(evaluation, scenario)

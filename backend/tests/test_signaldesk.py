@@ -15,9 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 from google.genai import errors as genai_errors
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.database import Database
-from app.main import _RATE_BUCKETS, app, get_db, get_market_adapter, get_settings
+from app.main import _RATE_BUCKETS, app, get_db, get_market_adapter, get_settings as main_get_settings
 from app.schemas import (
     Company,
     CompanyResearchBundle,
@@ -25,6 +25,7 @@ from app.schemas import (
     MarketDataPoint,
     MarketShockSubmission,
     PortfolioHoldingInput,
+    PortfolioTransactionInput,
     PortfolioUpdateRequest,
     PriceBar,
     ProviderId,
@@ -58,6 +59,7 @@ from app.services.market_shock import get_shock_scenarios, run_market_shock_test
 from app.services.portfolio import (
     compute_series_max_drawdown_pct,
     evaluate_portfolio,
+    execute_portfolio_transaction,
     simulate_stress_test,
 )
 
@@ -947,7 +949,7 @@ def test_provider_connection_verification_states_and_caching(
     assert cached["gemini"].status == "connected" and cached["gemini"].cached is True
 
     # Verify /api/providers/verify endpoint, secret isolation, body limit, and rate limit
-    app.dependency_overrides[get_settings] = lambda: cfg
+    app.dependency_overrides[main_get_settings] = lambda: cfg
     try:
         client = TestClient(app)
         v1 = client.post("/api/providers/verify")
@@ -972,4 +974,109 @@ def test_provider_connection_verification_states_and_caching(
     finally:
         clear_provider_verify_cache()
         _RATE_BUCKETS.clear()
+        app.dependency_overrides.clear()
+
+
+def test_blank_env_vars_and_invalid_ticker_queries_do_not_500(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty numeric env vars on Vercel and malformed query tickers must never cause HTTP 500."""
+    monkeypatch.setenv("AI_REQUEST_TIMEOUT_SECONDS", "")
+    monkeypatch.setenv("AI_MAX_RETRIES", "   ")
+    monkeypatch.setenv("RATE_LIMIT_MAX_REQUESTS", "not-an-int")
+    get_settings.cache_clear()
+    try:
+        cfg = get_settings()
+        assert cfg.ai_request_timeout_seconds == 45.0
+        assert cfg.ai_max_retries == 2
+        assert cfg.rate_limit_max_requests == 20
+    finally:
+        get_settings.cache_clear()
+
+    db = Database(str(tmp_path / "queries.db"))
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_market_adapter] = lambda: StubMarketDataAdapter()
+    try:
+        client = TestClient(app)
+        r1 = client.get("/api/research/runs?ticker=!!!")
+        r2 = client.get("/api/shock/events?ticker=$$$")
+        assert r1.status_code == 400
+        assert r2.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_portfolio_transactions_and_performance_series(tmp_path: Path) -> None:
+    """Paper BUY/SELL transactions validate cash/shares deterministically, persist history, and compute performance_series."""
+    db = Database(str(tmp_path / "portfolio_tx.db"))
+    adapter = StubMarketDataAdapter()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_market_adapter] = lambda: adapter
+
+    try:
+        client = TestClient(app)
+        initial = client.get("/api/portfolio")
+        assert initial.status_code == 200
+        init_json = initial.json()
+        assert len(init_json["performance_series"]) == 4
+        init_rel = next((h["quantity"] for h in init_json["holdings"] if h["ticker"] == "RELIANCE.NS"), 0.0)
+
+        # Valid BUY within cash balance
+        buy_res = client.post(
+            "/api/portfolio/transactions",
+            json={
+                "ticker": "RELIANCE.NS",
+                "side": "BUY",
+                "quantity": 10,
+                "price": 1300.0,
+                "note": "Simulated entry",
+            },
+        )
+        assert buy_res.status_code == 200
+        buy_json = buy_res.json()
+        assert len(buy_json["transactions"]) == 1
+        assert buy_json["transactions"][0]["side"] == "BUY"
+        assert buy_json["transactions"][0]["ticker"] == "RELIANCE.NS"
+
+        # Invalid BUY exceeding cash -> 400 (never 500)
+        overspend = client.post(
+            "/api/portfolio/transactions",
+            json={
+                "ticker": "TCS.NS",
+                "side": "BUY",
+                "quantity": 5000,
+                "price": 4000.0,
+                "note": "Too large",
+            },
+        )
+        assert overspend.status_code == 400
+
+        # Invalid SELL exceeding held shares -> 400
+        oversell = client.post(
+            "/api/portfolio/transactions",
+            json={
+                "ticker": "RELIANCE.NS",
+                "side": "SELL",
+                "quantity": 999,
+                "price": 1320.0,
+                "note": "Too many shares",
+            },
+        )
+        assert oversell.status_code == 400
+
+        # Valid partial SELL records realized PnL and updates quantity
+        sell_res = client.post(
+            "/api/portfolio/transactions",
+            json={
+                "ticker": "RELIANCE.NS",
+                "side": "SELL",
+                "quantity": 4,
+                "price": 1350.0,
+                "note": "Trim position",
+            },
+        )
+        assert sell_res.status_code == 200
+        sell_json = sell_res.json()
+        assert len(sell_json["transactions"]) == 2
+        rel = next(h for h in sell_json["holdings"] if h["ticker"] == "RELIANCE.NS")
+        assert rel["quantity"] == init_rel + 6
+    finally:
         app.dependency_overrides.clear()

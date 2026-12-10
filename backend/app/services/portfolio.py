@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
+import uuid
 
 from ..schemas import (
     LimitBreach,
     PortfolioEvaluation,
     PortfolioHoldingComputed,
+    PortfolioHoldingInput,
+    PortfolioPerformancePoint,
+    PortfolioTransactionInput,
+    PortfolioTransactionRecord,
     PortfolioUpdateRequest,
     SectorExposure,
     StressTestResult,
@@ -39,6 +45,7 @@ def evaluate_portfolio(
     request: PortfolioUpdateRequest,
     updated_at: str,
     market_adapter: MarketDataAdapter | None = None,
+    transactions: list[PortfolioTransactionRecord] | None = None,
 ) -> PortfolioEvaluation:
     """Evaluate holdings, weights, sector concentration, historical drawdown, and risk-limit breaches."""
     holdings_computed: list[PortfolioHoldingComputed] = []
@@ -66,16 +73,20 @@ def evaluate_portfolio(
         price_ts: str | None = None
 
         if price is None and market_adapter is not None:
-            fetched_price, fetched_ts, fetched_sector = market_adapter.fetch_latest_close(ticker)
-            if fetched_price is not None:
-                price = fetched_price
-                price_source = "market_data"
-                price_ts = fetched_ts
-            if sector == "Unknown" and fetched_sector:
-                sector = fetched_sector
-            bundle = market_adapter.fetch_company_research(ticker, period="3mo")
-            if bundle.price_history:
-                date_close_maps[ticker] = {bar.date: bar.close for bar in bundle.price_history}
+            try:
+                fetched_price, fetched_ts, fetched_sector = market_adapter.fetch_latest_close(ticker)
+                if fetched_price is not None:
+                    price = fetched_price
+                    price_source = "market_data"
+                    price_ts = fetched_ts
+                if sector == "Unknown" and fetched_sector:
+                    sector = fetched_sector
+                bundle = market_adapter.fetch_company_research(ticker, period="3mo")
+                if bundle.price_history:
+                    date_close_maps[ticker] = {bar.date: bar.close for bar in bundle.price_history}
+            except Exception:  # noqa: BLE001
+                # Market adapter failure must never crash portfolio evaluation
+                pass
 
         if price is None:
             any_missing_price = True
@@ -196,8 +207,9 @@ def evaluate_portfolio(
             )
         )
 
-    # Calculate 3-month historical portfolio drawdown if all holdings have historical series
+    # Calculate 3-month historical portfolio drawdown and equity series if all holdings have historical series
     historical_dd: float | None = None
+    performance_series: list[PortfolioPerformancePoint] = []
     if not final_holdings:
         drawdown_note = "No holdings in portfolio; historical drawdown is 0.00%."
         historical_dd = 0.0
@@ -210,10 +222,19 @@ def evaluate_portfolio(
             set.intersection(*(set(date_close_maps[h.ticker].keys()) for h in final_holdings))
         )
         if len(common_dates) >= 2:
-            equity_curve = [
-                cash_balance + sum(h.quantity * date_close_maps[h.ticker][d] for h in final_holdings)
-                for d in common_dates
-            ]
+            equity_curve: list[float] = []
+            for d in common_dates:
+                inv = round(sum(h.quantity * date_close_maps[h.ticker][d] for h in final_holdings), 2)
+                eq = round(cash_balance + inv, 2)
+                equity_curve.append(eq)
+                performance_series.append(
+                    PortfolioPerformancePoint(
+                        date=d,
+                        equity=eq,
+                        invested_value=inv,
+                        cash_balance=round(cash_balance, 2),
+                    )
+                )
             historical_dd = compute_series_max_drawdown_pct(equity_curve)
             drawdown_note = (
                 f"Computed across {len(common_dates)} overlapping historical trading sessions (3M yfinance closes) "
@@ -273,11 +294,99 @@ def evaluate_portfolio(
         sector_exposures=sector_exposures,
         risk_limits=request.risk_limits,
         breaches=breaches,
+        performance_series=performance_series,
+        transactions=list(transactions or []),
         missing_price_tickers=missing_price_tickers,
         warnings=warnings,
         limitations=limitations,
         updated_at=updated_at,
     )
+
+
+def execute_portfolio_transaction(
+    portfolio: PortfolioUpdateRequest,
+    tx_input: PortfolioTransactionInput,
+) -> tuple[PortfolioUpdateRequest, PortfolioTransactionRecord]:
+    """Deterministically apply a simulated BUY or SELL trade to a paper portfolio."""
+    ticker = normalize_ticker(tx_input.ticker)
+    known_co = COMPANY_INDEX.get(ticker)
+    qty = round(float(tx_input.quantity), 4)
+    price = round(float(tx_input.price), 2)
+    notional = round(qty * price, 2)
+
+    current_cost_basis = sum(h.quantity * h.average_cost for h in portfolio.holdings)
+    cash_available = round(portfolio.starting_capital - current_cost_basis, 2)
+
+    holdings_list = list(portfolio.holdings)
+    existing_idx = next(
+        (idx for idx, h in enumerate(holdings_list) if normalize_ticker(h.ticker) == ticker),
+        None,
+    )
+
+    if tx_input.side == "BUY":
+        if notional > cash_available + 0.01:
+            raise ValueError(
+                f"Insufficient simulated cash (INR {cash_available:,.2f} available, "
+                f"INR {notional:,.2f} required to buy {qty:g} {ticker})."
+            )
+        if existing_idx is not None:
+            old = holdings_list[existing_idx]
+            new_qty = round(old.quantity + qty, 4)
+            new_avg = round(((old.quantity * old.average_cost) + notional) / new_qty, 2)
+            holdings_list[existing_idx] = old.model_copy(
+                update={
+                    "quantity": new_qty,
+                    "average_cost": new_avg,
+                    "market_price": None,  # Reset manual override so live market adapter can refresh
+                }
+            )
+        else:
+            resolved_sector = (
+                tx_input.sector
+                if tx_input.sector and tx_input.sector != "Unknown"
+                else (known_co.sector if known_co else "Unknown")
+            )
+            holdings_list.append(
+                PortfolioHoldingInput(
+                    ticker=ticker,
+                    name=known_co.name if known_co else ticker,
+                    sector=resolved_sector,
+                    quantity=qty,
+                    average_cost=price,
+                    market_price=None,
+                )
+            )
+    elif tx_input.side == "SELL":
+        if existing_idx is None:
+            raise ValueError(f"Cannot sell {ticker}: no existing position held in paper portfolio.")
+        old = holdings_list[existing_idx]
+        if qty > old.quantity + 1e-6:
+            raise ValueError(
+                f"Insufficient {ticker} shares to sell (held: {old.quantity:g}, requested: {qty:g})."
+            )
+        remaining = round(old.quantity - qty, 4)
+        # Realized PnL proceeds adjust starting_capital cash pool when selling relative to cost basis
+        realized_pnl = round((price - old.average_cost) * qty, 2)
+        new_starting_capital = max(1000.0, round(portfolio.starting_capital + realized_pnl, 2))
+        if remaining <= 1e-6:
+            holdings_list.pop(existing_idx)
+        else:
+            holdings_list[existing_idx] = old.model_copy(update={"quantity": remaining})
+        portfolio = portfolio.model_copy(update={"starting_capital": new_starting_capital})
+
+    updated_portfolio = portfolio.model_copy(update={"holdings": holdings_list})
+    tx_record = PortfolioTransactionRecord(
+        tx_id=f"TX-{uuid.uuid4().hex[:10].upper()}",
+        portfolio_id="default",
+        ticker=ticker,
+        side=tx_input.side,
+        quantity=qty,
+        price=price,
+        total_amount=notional,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        note=tx_input.note.strip() if tx_input.note else None,
+    )
+    return updated_portfolio, tx_record
 
 
 def simulate_stress_test(

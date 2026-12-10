@@ -415,6 +415,34 @@ class StressTestResult(BaseModel):
     breaches_after_shock: list[LimitBreach] = Field(default_factory=list)
 
 
+class PortfolioTransactionInput(BaseModel):
+    ticker: str = Field(..., min_length=2, max_length=24)
+    side: Literal["BUY", "SELL"]
+    quantity: float = Field(..., gt=0, le=1_000_000)
+    price: float = Field(..., gt=0, le=10_000_000)
+    sector: str = Field(default="Unknown", min_length=2, max_length=80)
+    note: str | None = Field(default=None, max_length=200)
+
+
+class PortfolioTransactionRecord(BaseModel):
+    tx_id: str
+    portfolio_id: str = "default"
+    ticker: str
+    side: Literal["BUY", "SELL"]
+    quantity: float
+    price: float
+    total_amount: float
+    created_at: str
+    note: str | None = None
+
+
+class PortfolioPerformancePoint(BaseModel):
+    date: str
+    equity: float
+    invested_value: float
+    cash_balance: float
+
+
 class PortfolioEvaluation(BaseModel):
     portfolio_id: str
     name: str
@@ -429,6 +457,8 @@ class PortfolioEvaluation(BaseModel):
     total_unrealized_pnl_pct: float | None
     historical_drawdown_pct: float | None
     drawdown_basis_note: str
+    performance_series: list[PortfolioPerformancePoint] = Field(default_factory=list)
+    transactions: list[PortfolioTransactionRecord] = Field(default_factory=list)
     holdings: list[PortfolioHoldingComputed]
     sector_exposures: list[SectorExposure]
     risk_limits: RiskLimit

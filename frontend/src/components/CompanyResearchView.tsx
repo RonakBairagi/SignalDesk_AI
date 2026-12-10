@@ -16,6 +16,29 @@ interface CompanyResearchViewProps {
   onRefresh: () => void;
 }
 
+const POSITIVE_KEYWORDS = ['growth', 'profit', 'beat', 'surge', 'upgrade', 'strong', 'dividend', 'record', 'expansion', 'win'];
+const NEGATIVE_KEYWORDS = ['loss', 'decline', 'drop', 'investigation', 'penalty', 'fraud', 'risk', 'slump', 'cut', 'downgrade'];
+
+function computeHeadlineSentiment(bundle: CompanyResearchBundle | null) {
+  if (!bundle) return { positive: 0, negative: 0, neutral: 0, label: 'Unavailable' };
+  const newsItems = bundle.sources.filter((s) => s.source_type === 'news');
+  if (newsItems.length === 0) return { positive: 0, negative: 0, neutral: 0, label: 'No News Retrieved' };
+  let positive = 0;
+  let negative = 0;
+  let neutral = 0;
+  for (const item of newsItems) {
+    const text = `${item.title} ${item.excerpt ?? ''}`.toLowerCase();
+    const posHits = POSITIVE_KEYWORDS.filter((k) => text.includes(k)).length;
+    const negHits = NEGATIVE_KEYWORDS.filter((k) => text.includes(k)).length;
+    if (posHits > negHits) positive += 1;
+    else if (negHits > posHits) negative += 1;
+    else neutral += 1;
+  }
+  const label =
+    positive > negative ? 'Net Positive Skew' : negative > positive ? 'Net Cautious Skew' : 'Balanced / Mixed';
+  return { positive, negative, neutral, label };
+}
+
 export function CompanyResearchView({
   ticker,
   companies,
@@ -166,7 +189,24 @@ export function CompanyResearchView({
       {/* News & Filing Reference Links */}
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">Retrieved News, Market Sources & Exchange References</h2>
+          <div>
+            <h2 className="card-title">Retrieved News, Market Sources & Exchange References</h2>
+            {bundle && bundle.sources.some((s) => s.source_type === 'news') && (
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
+                {(() => {
+                  const s = computeHeadlineSentiment(bundle);
+                  return (
+                    <>
+                      <span className="badge badge-info">Headline Sentiment: {s.label}</span>
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        (+{s.positive} / -{s.negative} / ={s.neutral} · Deterministic keyword heuristic on retrieved titles/excerpts, not an LLM score)
+                      </span>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
           <span className="muted" style={{ fontSize: 12 }}>
             Retrieved at {formatTimestamp(bundle?.retrieved_at)}
           </span>

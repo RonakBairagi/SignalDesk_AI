@@ -26,6 +26,26 @@ def _is_key_set(raw: str | None) -> bool:
     return not any(lower.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
+def _env_float(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, float(raw)))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, int(raw)))
+    except ValueError:
+        return default
+
+
 class Settings(BaseModel):
     """Typed runtime settings for Gemini, OpenAI, and Anthropic without hardcoded secrets."""
 
@@ -106,13 +126,13 @@ def get_settings() -> Settings:
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
         anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5").strip() or "claude-haiku-4-5",
         database_path=db_path,
-        ai_request_timeout_seconds=float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "45")),
-        ai_max_retries=int(os.getenv("AI_MAX_RETRIES", "2")),
-        ai_max_output_tokens=int(os.getenv("AI_MAX_OUTPUT_TOKENS", "1400")),
-        provider_verify_cache_ttl_seconds=int(os.getenv("PROVIDER_VERIFY_CACHE_TTL_SECONDS", "300")),
-        rate_limit_window_seconds=int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")),
-        rate_limit_max_requests=int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "20")),
-        market_data_timeout_seconds=float(os.getenv("MARKET_DATA_TIMEOUT_SECONDS", "15")),
+        ai_request_timeout_seconds=_env_float("AI_REQUEST_TIMEOUT_SECONDS", 45.0, 5.0, 180.0),
+        ai_max_retries=_env_int("AI_MAX_RETRIES", 2, 0, 5),
+        ai_max_output_tokens=_env_int("AI_MAX_OUTPUT_TOKENS", 1400, 256, 4096),
+        provider_verify_cache_ttl_seconds=_env_int("PROVIDER_VERIFY_CACHE_TTL_SECONDS", 300, 10, 3600),
+        rate_limit_window_seconds=_env_int("RATE_LIMIT_WINDOW_SECONDS", 60, 10, 600),
+        rate_limit_max_requests=_env_int("RATE_LIMIT_MAX_REQUESTS", 20, 2, 200),
+        market_data_timeout_seconds=_env_float("MARKET_DATA_TIMEOUT_SECONDS", 15.0, 3.0, 60.0),
         cors_origins=origins,
         cors_origin_regex=raw_regex,
     )

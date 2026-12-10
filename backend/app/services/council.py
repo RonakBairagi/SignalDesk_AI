@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -278,27 +279,67 @@ def execute_research_run(
         ]
         failed_non_recoverable: dict[ProviderId, AIProviderError] = {}
 
-        for role, pid, runner in role_plan:
+        def _execute_role(
+            role: str, pid: ProviderId, runner: Any
+        ) -> tuple[str, ProviderId, AgentAnalysis, list[ResearchClaim], AIProviderError | None]:
             prov, init_err, model_id = _get_provider(pid)
             if prov is None:
-                missing_or_failed.append(f"{role} ({pid}: missing_credentials)")
-                prior_analyses.append(
-                    _missing_agent_stub(role, pid, model_id, init_err or "Credentials missing.", "missing_credentials")
+                return (
+                    role,
+                    pid,
+                    _missing_agent_stub(
+                        role, pid, model_id, init_err or "Credentials missing.", "missing_credentials"
+                    ),
+                    [],
+                    None,
                 )
-                continue
             try:
                 analysis, claims = runner(prov, bundle, research_question, shock_context)
-                prior_analyses.append(analysis)
+                return role, pid, analysis, claims, None
+            except AIProviderError as exc:
+                return (
+                    role,
+                    pid,
+                    _missing_agent_stub(role, pid, model_id, str(exc), "failed"),
+                    [],
+                    exc,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("unexpected_agent_error role=%s provider=%s err=%s", role, pid, type(exc).__name__)
+                wrapped = AIProviderError(
+                    f"{pid.title()} execution failed safely ({type(exc).__name__}).",
+                    provider=pid,
+                    error_kind="unexpected_error",
+                    status_code=502,
+                    recoverable=True,
+                )
+                return (
+                    role,
+                    pid,
+                    _missing_agent_stub(role, pid, model_id, str(wrapped), "failed"),
+                    [],
+                    wrapped,
+                )
+
+        # Execute the 3 analyst providers concurrently so a slow provider never stalls Vercel timeouts
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(_execute_role, role, pid, runner) for role, pid, runner in role_plan]
+            role_results = [fut.result() for fut in futures]
+
+        for role, pid, analysis, claims, err in role_results:
+            prior_analyses.append(analysis)
+            if analysis.execution_status == "succeeded":
                 collected_claims.extend(claims)
                 if pid not in providers_used:
                     providers_used.append(pid)
-            except AIProviderError as exc:
-                missing_or_failed.append(f"{role} ({pid}: {exc.error_kind})")
-                if not exc.recoverable:
-                    failed_non_recoverable[pid] = exc
-                prior_analyses.append(
-                    _missing_agent_stub(role, pid, model_id, str(exc), "failed")
-                )
+            elif analysis.execution_status == "missing_credentials":
+                missing_or_failed.append(f"{role} ({pid}: missing_credentials)")
+            elif err is not None:
+                missing_or_failed.append(f"{role} ({pid}: {err.error_kind})")
+                if not err.recoverable:
+                    failed_non_recoverable[pid] = err
+            else:
+                missing_or_failed.append(f"{role} ({pid}: failed)")
 
         # Deterministic pre-judge evidence audit on claims collected so far
         _, pre_audit = verify_claims_against_sources(collected_claims, bundle.sources)
@@ -558,12 +599,15 @@ def evaluate_forecast_against_market(
             note="Forecast recorded as insufficient_evidence; no directional benchmark prediction was issued to score.",
         )
     else:
-        stock_bundle = market_adapter.fetch_company_research(run.ticker, period="3mo")
+        try:
+            stock_bundle = market_adapter.fetch_company_research(run.ticker, period="3mo")
+        except Exception:  # noqa: BLE001
+            stock_bundle = None
         entry_date = (existing_eval.entry_date if existing_eval and existing_eval.entry_date else run.created_at[:10])
         entry_price = existing_eval.entry_price_inr if existing_eval else None
 
-        latest_bar = stock_bundle.price_history[-1] if stock_bundle.price_history else None
-        if entry_price is None and stock_bundle.price_history:
+        latest_bar = stock_bundle.price_history[-1] if (stock_bundle and stock_bundle.price_history) else None
+        if entry_price is None and stock_bundle and stock_bundle.price_history:
             for bar in stock_bundle.price_history:
                 if bar.date >= entry_date:
                     entry_price = bar.close

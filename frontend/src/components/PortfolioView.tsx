@@ -5,6 +5,7 @@ import type {
   Company,
   PortfolioEvaluation,
   PortfolioHoldingInput,
+  PortfolioTransactionInput,
   RiskLimit,
   StressTestResult,
 } from '../types';
@@ -21,6 +22,7 @@ interface PortfolioViewProps {
     holdings: PortfolioHoldingInput[];
     risk_limits: RiskLimit;
   }) => Promise<void>;
+  onSubmitTransaction: (payload: PortfolioTransactionInput) => Promise<void>;
   onRunStressTest: (payload: {
     scenario_name: string;
     broad_market_shock_pct: number;
@@ -36,6 +38,7 @@ export function PortfolioView({
   saving,
   error,
   onSavePortfolio,
+  onSubmitTransaction,
   onRunStressTest,
 }: PortfolioViewProps) {
   const [capital, setCapital] = useState<string>(() =>
@@ -77,6 +80,47 @@ export function PortfolioView({
   const [sectorExtraShock, setSectorExtraShock] = useState<string>('0');
   const [stressResult, setStressResult] = useState<StressTestResult | null>(null);
   const [stressRunning, setStressRunning] = useState<boolean>(false);
+
+  // Simulated Buy/Sell order ticket state
+  const [txTicker, setTxTicker] = useState<string>('TCS.NS');
+  const [txAction, setTxAction] = useState<'BUY' | 'SELL'>('BUY');
+  const [txQty, setTxQty] = useState<string>('10');
+  const [txPrice, setTxPrice] = useState<string>('3850');
+  const [txNote, setTxNote] = useState<string>('Simulated paper trade');
+  const [txSubmitting, setTxSubmitting] = useState<boolean>(false);
+
+  const handleTradeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const qty = Number(txQty);
+    const price = Number(txPrice);
+    if (!txTicker.trim()) {
+      setFormValidation('Transaction ticker is required.');
+      return;
+    }
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setFormValidation('Transaction quantity must be greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      setFormValidation('Execution price (INR) must be greater than 0.');
+      return;
+    }
+    setFormValidation(null);
+    setTxSubmitting(true);
+    try {
+      const match = companies.find((c) => c.ticker === txTicker.trim().toUpperCase());
+      await onSubmitTransaction({
+        ticker: txTicker.trim().toUpperCase(),
+        side: txAction,
+        quantity: qty,
+        price,
+        sector: match?.sector ?? 'Unknown',
+        note: txNote.trim() || undefined,
+      });
+    } finally {
+      setTxSubmitting(false);
+    }
+  };
 
   const handleSave = async () => {
     const capNum = Number(capital);
@@ -698,6 +742,213 @@ export function PortfolioView({
                 </ul>
               </div>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* Simulated Order Execution Ticket + 3M Backcast Equity Chart */}
+      <div className="grid-2">
+        <form className="card" onSubmit={handleTradeSubmit}>
+          <div className="card-header">
+            <h2 className="card-title">Simulated Order Execution (Paper Only)</h2>
+            <span className="badge badge-info">No Live Brokerage</span>
+          </div>
+          <div className="grid-2">
+            <div>
+              <label className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                Order Side
+              </label>
+              <select
+                className="select"
+                style={{ width: '100%' }}
+                value={txAction}
+                onChange={(e) => setTxAction(e.target.value as 'BUY' | 'SELL')}
+              >
+                <option value="BUY">BUY (Paper Long)</option>
+                <option value="SELL">SELL (Reduce / Exit)</option>
+              </select>
+            </div>
+            <div>
+              <label className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                Ticker
+              </label>
+              <input
+                type="text"
+                className="input mono"
+                style={{ width: '100%' }}
+                list="portfolio-ticker-options"
+                value={txTicker}
+                onChange={(e) => {
+                  const next = e.target.value.toUpperCase();
+                  setTxTicker(next);
+                  const held = evaluation?.holdings.find((h) => h.ticker === next);
+                  if (held?.market_price) setTxPrice(String(held.market_price));
+                }}
+                required
+              />
+            </div>
+            <div>
+              <label className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                Quantity
+              </label>
+              <input
+                type="number"
+                className="input mono"
+                style={{ width: '100%' }}
+                value={txQty}
+                onChange={(e) => setTxQty(e.target.value)}
+                min={0.01}
+                step="any"
+                required
+              />
+            </div>
+            <div>
+              <label className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                Simulated Fill Price (INR)
+              </label>
+              <input
+                type="number"
+                className="input mono"
+                style={{ width: '100%' }}
+                value={txPrice}
+                onChange={(e) => setTxPrice(e.target.value)}
+                min={0.01}
+                step="any"
+                required
+              />
+            </div>
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <label className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+              Rationale / Note
+            </label>
+            <input
+              type="text"
+              className="input"
+              style={{ width: '100%' }}
+              value={txNote}
+              onChange={(e) => setTxNote(e.target.value)}
+              maxLength={240}
+            />
+          </div>
+          <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span className="muted" style={{ fontSize: 12 }}>
+              Notional: {formatInr((Number(txQty) || 0) * (Number(txPrice) || 0))}
+            </span>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={txSubmitting || saving}>
+              {txSubmitting ? 'Recording...' : `Record Simulated ${txAction}`}
+            </button>
+          </div>
+        </form>
+
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">3M Constant-Share Historical Equity Curve</h2>
+            <span className="badge badge-neutral">Backcast Simulation</span>
+          </div>
+          {!evaluation || evaluation.performance_series.length < 2 ? (
+            <p className="muted" style={{ fontSize: 13 }}>
+              {evaluation?.drawdown_basis_note ??
+                'Overlapping 3-month daily price bars are unavailable across current holdings.'}
+            </p>
+          ) : (
+            (() => {
+              const pts = evaluation.performance_series;
+              const minEq = Math.min(...pts.map((p) => p.equity));
+              const maxEq = Math.max(...pts.map((p) => p.equity));
+              const span = Math.max(1, maxEq - minEq);
+              const W = 520;
+              const H = 150;
+              const pathD = pts
+                .map((pt, idx) => {
+                  const x = 8 + (idx / (pts.length - 1)) * (W - 16);
+                  const y = H - 14 - ((pt.equity - minEq) / span) * (H - 28);
+                  return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+                })
+                .join(' ');
+              const latest = pts[pts.length - 1];
+              const returnPct =
+                evaluation.starting_capital > 0
+                  ? ((latest.equity - evaluation.starting_capital) / evaluation.starting_capital) * 100
+                  : 0;
+              return (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
+                    <span className="muted">
+                      {pts[0].date} → {latest.date} ({pts.length} sessions)
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontWeight: 700,
+                        color: returnPct >= 0 ? 'var(--positive)' : 'var(--negative)',
+                      }}
+                    >
+                      {returnPct >= 0 ? '+' : ''}
+                      {returnPct.toFixed(2)}% vs starting capital
+                    </span>
+                  </div>
+                  <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 150, display: 'block' }}>
+                    <path d={pathD} fill="none" stroke="var(--accent-cyan)" strokeWidth="2.2" />
+                  </svg>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }} className="muted mono">
+                    <span>Low: {formatInr(minEq)}</span>
+                    <span>High: {formatInr(maxEq)}</span>
+                    <span>End: {formatInr(latest.equity)}</span>
+                  </div>
+                </div>
+              );
+            })()
+          )}
+        </div>
+      </div>
+
+      {/* Persisted Paper Transaction Log */}
+      <div className="card">
+        <div className="card-header">
+          <h2 className="card-title">
+            Simulated Transaction Ledger ({evaluation?.transactions?.length ?? 0})
+          </h2>
+          <span className="muted" style={{ fontSize: 12 }}>
+            Hypothetical paper fills only
+          </span>
+        </div>
+        {!evaluation || evaluation.transactions.length === 0 ? (
+          <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+            No paper transactions recorded yet. Submit a simulated BUY or SELL order above to create an audit trail.
+          </p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Action</th>
+                  <th>Ticker</th>
+                  <th className="num">Qty</th>
+                  <th className="num">Fill Price</th>
+                  <th className="num">Notional</th>
+                  <th>Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                {evaluation.transactions.map((tx) => (
+                  <tr key={tx.tx_id}>
+                    <td className="muted" style={{ fontSize: 11 }}>{formatTimestamp(tx.created_at)}</td>
+                    <td>
+                      <span className={`badge ${tx.side === 'BUY' ? 'badge-positive' : 'badge-warning'}`}>
+                        {tx.side}
+                      </span>
+                    </td>
+                    <td className="mono">{tx.ticker}</td>
+                    <td className="num mono">{tx.quantity}</td>
+                    <td className="num mono">{formatInr(tx.price)}</td>
+                    <td className="num mono">{formatInr(tx.total_amount)}</td>
+                    <td className="muted" style={{ fontSize: 12 }}>{tx.note || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

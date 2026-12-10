@@ -10,6 +10,7 @@ interface ReportViewProps {
 
 export function ReportView({ currentRun }: ReportViewProps) {
   const [lang, setLang] = useState<'en' | 'hi' | 'bn'>('en');
+  const [simplifiedMode, setSimplifiedMode] = useState<boolean>(false);
 
   if (!currentRun) {
     return (
@@ -93,6 +94,13 @@ export function ReportView({ currentRun }: ReportViewProps) {
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${simplifiedMode ? 'btn-primary' : ''}`}
+              onClick={() => setSimplifiedMode((prev) => !prev)}
+            >
+              {simplifiedMode ? 'Full Report' : 'Simplified Digest'}
+            </button>
             <button type="button" className="btn btn-sm" onClick={exportMarkdown}>
               Export Markdown
             </button>
@@ -139,7 +147,29 @@ export function ReportView({ currentRun }: ReportViewProps) {
       </div>
 
       {/* Three Perspectives + Judge */}
-      <div className="grid-3">
+      {simplifiedMode ? (
+        <div className="card">
+          <h2 className="card-title" style={{ marginBottom: 8 }}>
+            Simplified 3-Point Takeaway (Non-Jargon Mode)
+          </h2>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7 }}>
+            <li>
+              <strong>What went well (Bull):</strong> {r.bull_takeaway}
+            </li>
+            <li>
+              <strong>Key worry (Bear):</strong> {r.bear_takeaway}
+            </li>
+            <li>
+              <strong>Reality check (Skeptic):</strong> {r.skeptic_takeaway}
+            </li>
+          </ul>
+          <p className="muted" style={{ marginTop: 10, marginBottom: 0, fontSize: 12 }}>
+            Switch back to <strong>Full Report</strong> above to inspect the full glossary, risks, and individual claim citations.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="grid-3">
         <div className="card">
           <div style={{ fontWeight: 700, color: 'var(--positive)', marginBottom: 6 }}>
             Bull Analyst Takeaway
@@ -238,6 +268,8 @@ export function ReportView({ currentRun }: ReportViewProps) {
           </table>
         </div>
       </div>
+        </>
+      )}
 
       <div className="banner banner-info" style={{ fontSize: 12 }}>
         <strong>Educational-Use & Guardrail Notice:</strong>{' '}

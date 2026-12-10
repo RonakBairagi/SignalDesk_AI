@@ -374,6 +374,34 @@ export interface LimitBreach {
   explanation: string;
 }
 
+export interface PortfolioPerformancePoint {
+  date: string;
+  equity: number;
+  invested_value: number;
+  cash_balance: number;
+}
+
+export interface PortfolioTransactionInput {
+  ticker: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  price: number;
+  sector?: string;
+  note?: string;
+}
+
+export interface PortfolioTransactionRecord {
+  tx_id: string;
+  portfolio_id: string;
+  ticker: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  price: number;
+  total_amount: number;
+  created_at: string;
+  note?: string | null;
+}
+
 export interface PortfolioEvaluation {
   portfolio_id: string;
   name: string;
@@ -392,6 +420,8 @@ export interface PortfolioEvaluation {
   sector_exposures: SectorExposure[];
   risk_limits: RiskLimit;
   breaches: LimitBreach[];
+  performance_series: PortfolioPerformancePoint[];
+  transactions: PortfolioTransactionRecord[];
   missing_price_tickers: string[];
   warnings: string[];
   limitations: string[];
