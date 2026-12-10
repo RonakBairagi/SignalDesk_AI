@@ -5,6 +5,7 @@ import type {
   MarketShockEvent,
   PortfolioEvaluation,
   PortfolioHoldingInput,
+  ProviderStatusItem,
   ResearchRun,
   RiskLimit,
   ShockScenarioTemplate,
@@ -53,6 +54,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => requestJson<SystemStatus>('/api/health'),
+  getProviderStatuses: () => requestJson<ProviderStatusItem[]>('/api/providers/status'),
+  verifyProviders: () =>
+    requestJson<ProviderStatusItem[]>('/api/providers/verify', { method: 'POST' }),
   listCompanies: (q = '') =>
     requestJson<Company[]>(`/api/companies${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   getMarketData: (ticker: string, period: '1mo' | '3mo' | '6mo' | '1y' = '6mo') =>

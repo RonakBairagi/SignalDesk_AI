@@ -1,4 +1,22 @@
-import type { ExecutionMode, FreshnessStatus, VerificationStatus } from '../types';
+import type { ExecutionMode, FreshnessStatus, ProviderState, VerificationStatus } from '../types';
+
+export function ProviderStateBadge({ status }: { status: ProviderState }) {
+  const map: Record<ProviderState, { label: string; cls: string }> = {
+    not_configured: { label: 'Not Configured', cls: 'badge badge-neutral' },
+    configured_unverified: { label: 'Configured · Unverified', cls: 'badge badge-info' },
+    connected: { label: 'Connected', cls: 'badge badge-positive' },
+    auth_failed: { label: 'Auth Failed', cls: 'badge badge-negative' },
+    model_unavailable: { label: 'Model Unavailable', cls: 'badge badge-negative' },
+    rate_limited: { label: 'Rate Limited', cls: 'badge badge-warning' },
+    unavailable: { label: 'Unavailable', cls: 'badge badge-negative' },
+    timed_out: { label: 'Timed Out', cls: 'badge badge-warning' },
+    configured: { label: 'Configured', cls: 'badge badge-info' },
+    missing: { label: 'Not Configured', cls: 'badge badge-neutral' },
+    error: { label: 'Error', cls: 'badge badge-negative' },
+  };
+  const cfg = map[status] ?? map.unavailable;
+  return <span className={cfg.cls}>{cfg.label}</span>;
+}
 
 export function FreshnessBadge({ status }: { status: FreshnessStatus }) {
   const map: Record<FreshnessStatus, { label: string; cls: string }> = {

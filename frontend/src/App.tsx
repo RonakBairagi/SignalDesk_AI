@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   Moon,
   Scale,
+  Server,
   ShieldAlert,
   Sun,
 } from 'lucide-react';
@@ -18,8 +19,10 @@ import { CouncilView } from './components/CouncilView';
 import { EvidenceView } from './components/EvidenceView';
 import { OverviewView } from './components/OverviewView';
 import { PortfolioView } from './components/PortfolioView';
+import { ProviderSettingsModal } from './components/ProviderSettingsModal';
 import { ReportView } from './components/ReportView';
 import { ShockLabView } from './components/ShockLabView';
+import { ProviderStateBadge } from './components/StatusBadges';
 import type {
   Company,
   CompanyResearchBundle,
@@ -48,9 +51,13 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: typeof LayoutDashboard }[] 
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [theme, setTheme] = useState<'navy' | 'light'>('navy');
 
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [providerModalOpen, setProviderModalOpen] = useState<boolean>(false);
+  const [verifyingProviders, setVerifyingProviders] = useState<boolean>(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+
   const [companies, setCompanies] = useState<Company[]>([]);
   const [selectedTicker, setSelectedTicker] = useState<string>('TCS.NS');
   const [customTickerInput, setCustomTickerInput] = useState<string>('');
@@ -85,6 +92,16 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  // Pause CSS ambient animations automatically when browser tab is hidden
+  useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.classList.toggle('animations-paused', document.hidden);
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => document.removeEventListener('visibilitychange', syncVisibility);
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -186,6 +203,19 @@ export function App() {
         c.sector.toLowerCase().includes(q)
     );
   }, [companies, companyFilter]);
+
+  const handleVerifyProviders = async () => {
+    setVerifyingProviders(true);
+    setVerifyError(null);
+    try {
+      const verifiedItems = await api.verifyProviders();
+      setStatus((prev) => (prev ? { ...prev, providers: verifiedItems } : prev));
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : 'Failed to verify provider connections.');
+    } finally {
+      setVerifyingProviders(false);
+    }
+  };
 
   const handleSelectTicker = (nextTicker: string) => {
     const cleaned = nextTicker.trim().toUpperCase();
@@ -301,10 +331,10 @@ export function App() {
         <aside className="sidebar" aria-label="Primary navigation">
           <div className="brand-block">
             <div className="brand-title">
-              <Activity size={18} style={{ color: 'var(--accent-primary)' }} />
+              <Activity size={18} style={{ color: 'var(--accent-cyan)' }} />
               <span>SignalDesk AI</span>
             </div>
-            <div className="brand-subtitle">Evidence-First Indian Equity Research</div>
+            <div className="brand-subtitle">Evidence-First Financial Intelligence</div>
           </div>
 
           <nav className="nav-list">
@@ -325,13 +355,24 @@ export function App() {
           </nav>
 
           <div className="sidebar-footer">
-            <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Provider Status</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Providers</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setProviderModalOpen(true)}
+                title="Inspect and verify live AI provider connections"
+              >
+                <Server size={12} /> Diagnostics
+              </button>
+            </div>
             {status?.providers?.map((p) => (
-              <div key={p.provider} style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+              <div
+                key={p.provider}
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}
+              >
                 <span>{p.provider.toUpperCase()}</span>
-                <span className={p.configured ? 'badge badge-positive' : 'badge badge-neutral'}>
-                  {p.configured ? 'Ready' : 'Missing'}
-                </span>
+                <ProviderStateBadge status={p.status} />
               </div>
             ))}
             <div>
@@ -340,10 +381,10 @@ export function App() {
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              onClick={() => setTheme((t) => (t === 'navy' ? 'light' : 'navy'))}
             >
-              {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
-              {theme === 'light' ? 'Dark Theme' : 'Light Theme'}
+              {theme === 'navy' ? <Sun size={13} /> : <Moon size={13} />}
+              {theme === 'navy' ? 'Light Surface' : 'Midnight Navy'}
             </button>
           </div>
         </aside>
@@ -418,6 +459,13 @@ export function App() {
             </div>
 
             <div className="topbar-controls">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setProviderModalOpen(true)}
+              >
+                <Server size={13} /> Providers
+              </button>
               <label htmlFor="execution-mode-select" className="muted" style={{ fontSize: 12 }}>
                 Mode:
               </label>
@@ -437,108 +485,117 @@ export function App() {
           <main className="content-wrap">
             {liveMisconfigured && (
               <div className="banner banner-warning">
-                <div>
+                <div style={{ flex: 1 }}>
                   <strong>Live AI Configuration Required ({executionMode.replace('_', ' ')}):</strong>{' '}
-                  Set server-side API keys in <code className="mono">.env</code> and restart the backend —{' '}
-                  <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
-                    Gemini Key
-                  </a>{' '}
-                  ·{' '}
-                  <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">
-                    OpenAI Key
-                  </a>{' '}
-                  ·{' '}
-                  <a href="https://platform.claude.com/keys" target="_blank" rel="noopener noreferrer">
-                    Claude Key
-                  </a>
-                  . Live mode never silently falls back to Demo Mode; switch the Mode selector above to{' '}
-                  <strong>Demo Mode (Deterministic)</strong> for reproducible offline evaluation.
+                  Set server-side keys (<code className="mono">GEMINI_API_KEY</code>,{' '}
+                  <code className="mono">OPENAI_API_KEY</code>,{' '}
+                  <code className="mono">ANTHROPIC_API_KEY</code>) in Vercel Project Settings → Environment
+                  Variables and redeploy — or switch to <strong>Demo Mode (Deterministic)</strong>.
                 </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setProviderModalOpen(true)}
+                >
+                  Open Diagnostics
+                </button>
               </div>
             )}
 
-            {activeTab === 'overview' && (
-              <OverviewView
-                ticker={selectedTicker}
-                bundle={bundle}
-                bundleLoading={bundleLoading}
-                bundleError={bundleError}
-                currentRun={currentRun}
-                recentRuns={recentRuns}
-                researchLoading={researchLoading}
-                researchError={researchError}
-                status={status}
-                executionMode={executionMode}
-                onStartResearch={handleStartResearch}
-                onSelectRun={(r) => {
-                  setCurrentRun(r);
-                  setSelectedTicker(r.ticker);
-                }}
-                onNavigate={(tab) => setActiveTab(tab)}
-                onRetryMarketData={() => loadMarketData(selectedTicker, period)}
-              />
-            )}
+            <div key={activeTab} className="view-enter">
+              {activeTab === 'overview' && (
+                <OverviewView
+                  ticker={selectedTicker}
+                  bundle={bundle}
+                  bundleLoading={bundleLoading}
+                  bundleError={bundleError}
+                  currentRun={currentRun}
+                  recentRuns={recentRuns}
+                  researchLoading={researchLoading}
+                  researchError={researchError}
+                  status={status}
+                  executionMode={executionMode}
+                  onStartResearch={handleStartResearch}
+                  onSelectRun={(r) => {
+                    setCurrentRun(r);
+                    setSelectedTicker(r.ticker);
+                  }}
+                  onNavigate={(tab) => setActiveTab(tab)}
+                  onRetryMarketData={() => loadMarketData(selectedTicker, period)}
+                  onOpenProviderSettings={() => setProviderModalOpen(true)}
+                />
+              )}
 
-            {activeTab === 'company' && (
-              <CompanyResearchView
-                ticker={selectedTicker}
-                companies={filteredCompanies}
-                period={period}
-                bundle={bundle}
-                loading={bundleLoading}
-                error={bundleError}
-                onSelectTicker={handleSelectTicker}
-                onChangePeriod={setPeriod}
-                onRefresh={() => loadMarketData(selectedTicker, period)}
-              />
-            )}
+              {activeTab === 'company' && (
+                <CompanyResearchView
+                  ticker={selectedTicker}
+                  companies={filteredCompanies}
+                  period={period}
+                  bundle={bundle}
+                  loading={bundleLoading}
+                  error={bundleError}
+                  onSelectTicker={handleSelectTicker}
+                  onChangePeriod={setPeriod}
+                  onRefresh={() => loadMarketData(selectedTicker, period)}
+                />
+              )}
 
-            {activeTab === 'council' && (
-              <CouncilView
-                currentRun={currentRun}
-                recentRuns={recentRuns}
-                onSelectRun={(r) => setCurrentRun(r)}
-                onJumpToSource={(sid) => {
-                  setHighlightedSourceId(sid);
-                  setActiveTab('evidence');
-                }}
-                onEvaluateForecast={handleEvaluateForecast}
-              />
-            )}
+              {activeTab === 'council' && (
+                <CouncilView
+                  currentRun={currentRun}
+                  recentRuns={recentRuns}
+                  onSelectRun={(r) => setCurrentRun(r)}
+                  onJumpToSource={(sid) => {
+                    setHighlightedSourceId(sid);
+                    setActiveTab('evidence');
+                  }}
+                  onEvaluateForecast={handleEvaluateForecast}
+                />
+              )}
 
-            {activeTab === 'evidence' && (
-              <EvidenceView currentRun={currentRun} highlightedSourceId={highlightedSourceId} />
-            )}
+              {activeTab === 'evidence' && (
+                <EvidenceView currentRun={currentRun} highlightedSourceId={highlightedSourceId} />
+              )}
 
-            {activeTab === 'shock' && (
-              <ShockLabView
-                ticker={selectedTicker}
-                scenarios={scenarios}
-                events={shockEvents}
-                submitting={shockSubmitting}
-                error={shockError}
-                executionMode={executionMode}
-                onSubmitShock={handleSubmitShock}
-              />
-            )}
+              {activeTab === 'shock' && (
+                <ShockLabView
+                  ticker={selectedTicker}
+                  scenarios={scenarios}
+                  events={shockEvents}
+                  submitting={shockSubmitting}
+                  error={shockError}
+                  executionMode={executionMode}
+                  onSubmitShock={handleSubmitShock}
+                />
+              )}
 
-            {activeTab === 'portfolio' && (
-              <PortfolioView
-                key={portfolioEval?.updated_at ?? 'init'}
-                companies={companies}
-                evaluation={portfolioEval}
-                loading={portfolioLoading}
-                saving={portfolioSaving}
-                error={portfolioError}
-                onSavePortfolio={handleSavePortfolio}
-                onRunStressTest={handleRunStressTest}
-              />
-            )}
+              {activeTab === 'portfolio' && (
+                <PortfolioView
+                  key={portfolioEval?.updated_at ?? 'init'}
+                  companies={companies}
+                  evaluation={portfolioEval}
+                  loading={portfolioLoading}
+                  saving={portfolioSaving}
+                  error={portfolioError}
+                  onSavePortfolio={handleSavePortfolio}
+                  onRunStressTest={handleRunStressTest}
+                />
+              )}
 
-            {activeTab === 'report' && <ReportView currentRun={currentRun} />}
+              {activeTab === 'report' && <ReportView currentRun={currentRun} />}
+            </div>
           </main>
         </div>
       </div>
+
+      <ProviderSettingsModal
+        open={providerModalOpen}
+        providers={status?.providers ?? []}
+        verifying={verifyingProviders}
+        verifyError={verifyError}
+        onVerify={handleVerifyProviders}
+        onClose={() => setProviderModalOpen(false)}
+      />
     </>
   );
 }

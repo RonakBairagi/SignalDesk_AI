@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.database import Database
-from app.main import app, get_db, get_market_adapter, get_settings
+from app.main import _RATE_BUCKETS, app, get_db, get_market_adapter, get_settings
 from app.schemas import (
     Company,
     CompanyResearchBundle,
@@ -33,6 +34,8 @@ from app.services.ai_provider import (
     AnthropicProvider,
     GeminiProvider,
     OpenAIProvider,
+    clear_provider_verify_cache,
+    get_provider_statuses,
 )
 from app.services.council import evaluate_forecast_against_market, execute_research_run
 from app.services.evidence_engine import (
@@ -706,5 +709,87 @@ def test_api_never_leaks_secrets_and_enforces_modes(tmp_path: Path) -> None:
         eval_resp = client.post(f"/api/research/runs/{run_id}/evaluate-forecast")
         assert eval_resp.status_code == 200
         assert eval_resp.json()["forecast"]["outcome_evaluation"] is not None
+
+        # Security headers must be present
+        assert health.headers["X-Content-Type-Options"] == "nosniff"
+        assert health.headers["X-Frame-Options"] == "DENY"
+        assert health.headers["Cache-Control"] == "no-store"
     finally:
+        _RATE_BUCKETS.clear()
+        app.dependency_overrides.clear()
+
+
+def test_provider_connection_verification_states_and_caching(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clear_provider_verify_cache()
+    _RATE_BUCKETS.clear()
+
+    cfg = Settings(
+        gemini_api_key="SECRET_GEM_KEY_123",
+        openai_api_key="SECRET_OAI_KEY_456",
+        anthropic_api_key="SECRET_ANT_KEY_789",
+        database_path=str(tmp_path / "verify.db"),
+        rate_limit_max_requests=2,
+    )
+
+    # Without live probe, keys are configured_unverified
+    unverified = get_provider_statuses(cfg, run_live_probe=False)
+    assert all(p.status == "configured_unverified" and p.verified is False for p in unverified)
+
+    # Mock distinct per-provider probe outcomes: Gemini=200 connected, OpenAI=401 auth_failed, Anthropic=timeout
+    class ProbeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, url: str, headers: dict[str, str] | None = None):
+            if "generativelanguage.googleapis.com" in url:
+                class R200:
+                    status_code = 200
+                return R200()
+            if "api.openai.com" in url:
+                class R401:
+                    status_code = 401
+                return R401()
+            raise httpx.TimeoutException("simulated timeout")
+
+    monkeypatch.setattr("app.services.ai_provider.httpx.Client", ProbeClient)
+    probed = {p.provider: p for p in get_provider_statuses(cfg, run_live_probe=True)}
+    assert probed["gemini"].status == "connected" and probed["gemini"].verified is True
+    assert probed["openai"].status == "auth_failed" and probed["openai"].verified is False
+    assert probed["anthropic"].status == "timed_out" and probed["anthropic"].verified is False
+
+    # Subsequent status call hits TTL cache
+    cached = {p.provider: p for p in get_provider_statuses(cfg, run_live_probe=False)}
+    assert cached["gemini"].status == "connected" and cached["gemini"].cached is True
+
+    # Verify /api/providers/verify endpoint, secret isolation, body limit, and rate limit
+    app.dependency_overrides[get_settings] = lambda: cfg
+    try:
+        client = TestClient(app)
+        v1 = client.post("/api/providers/verify")
+        assert v1.status_code == 200
+        assert "SECRET_GEM_KEY_123" not in v1.text
+        assert "SECRET_OAI_KEY_456" not in v1.text
+        assert "SECRET_ANT_KEY_789" not in v1.text
+
+        v2 = client.post("/api/providers/verify")
+        assert v2.status_code == 200
+        v3 = client.post("/api/providers/verify")
+        assert v3.status_code == 429
+
+        # Oversized body (> 64 KB) rejected with 413
+        huge_body = '{"ticker":"TCS.NS","research_question":"' + ("x" * 70000) + '"}'
+        too_big = client.post(
+            "/api/research/runs",
+            content=huge_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert too_big.status_code == 413
+    finally:
+        clear_provider_verify_cache()
+        _RATE_BUCKETS.clear()
         app.dependency_overrides.clear()

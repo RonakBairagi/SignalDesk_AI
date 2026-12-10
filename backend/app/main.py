@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import defaultdict, deque
 from functools import lru_cache
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .config import Settings, get_settings
 from .database import Database
@@ -25,7 +28,7 @@ from .schemas import (
     StressTestScenarioInput,
     SystemStatusResponse,
 )
-from .services.ai_provider import AIProviderError
+from .services.ai_provider import AIProviderError, get_provider_statuses
 from .services.council import evaluate_forecast_against_market, execute_research_run
 from .services.market_data import MarketDataAdapter, YFinanceMarketDataAdapter, normalize_ticker
 from .services.market_shock import get_shock_scenarios, run_market_shock_test
@@ -50,6 +53,50 @@ app.add_middleware(
 )
 
 
+_MAX_BODY_BYTES = 64 * 1024
+_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _enforce_rate_limit(request: Request, cfg: Settings) -> None:
+    """Sliding-window rate limiter for AI execution and live verification routes."""
+    client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
+    key = f"{client_ip}:{request.url.path}"
+    now = time.monotonic()
+    bucket = _RATE_BUCKETS[key]
+    cutoff = now - cfg.rate_limit_window_seconds
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+    if len(bucket) >= cfg.rate_limit_max_requests:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for this endpoint. Wait a moment and retry.",
+        )
+    bucket.append(now)
+
+
+@app.middleware("http")
+async def security_headers_and_size_guard(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH"}:
+        content_len = request.headers.get("content-length")
+        if content_len and content_len.isdigit() and int(content_len) > _MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request payload exceeds 64 KB limit."})
+    try:
+        response = await call_next(request)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unhandled server exception on %s", request.url.path)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/")
 def root_info() -> dict[str, str]:
     return {
@@ -69,44 +116,14 @@ def get_market_adapter() -> MarketDataAdapter:
     return YFinanceMarketDataAdapter(cache_ttl_seconds=120)
 
 
-def _build_provider_status(cfg: Settings) -> list[ProviderStatusItem]:
-    return [
-        ProviderStatusItem(
-            provider="gemini",
-            display_name="Google Gemini API",
-            assigned_roles=["Bull Analyst (Agent A)"],
-            status="configured" if cfg.is_gemini_configured else "missing",
-            configured=cfg.is_gemini_configured,
-            model=cfg.gemini_model,
-            setup_url="https://aistudio.google.com/apikey",
-        ),
-        ProviderStatusItem(
-            provider="openai",
-            display_name="OpenAI API",
-            assigned_roles=["Bear Analyst (Agent B)", "Judge Agent"],
-            status="configured" if cfg.is_openai_configured else "missing",
-            configured=cfg.is_openai_configured,
-            model=cfg.openai_model,
-            setup_url="https://platform.openai.com/api-keys",
-        ),
-        ProviderStatusItem(
-            provider="anthropic",
-            display_name="Anthropic Claude API",
-            assigned_roles=["Skeptic Analyst (Agent C)"],
-            status="configured" if cfg.is_anthropic_configured else "missing",
-            configured=cfg.is_anthropic_configured,
-            model=cfg.anthropic_model,
-            setup_url="https://platform.claude.com/keys",
-        ),
-    ]
-
-
 @app.get("/api/health", response_model=SystemStatusResponse)
 def health_status(
+    verify: bool = Query(default=False),
     cfg: Settings = Depends(get_settings),
     db: Database = Depends(get_db),
     adapter: MarketDataAdapter = Depends(get_market_adapter),
 ) -> SystemStatusResponse:
+    providers = get_provider_statuses(cfg, run_live_probe=verify, force_refresh=False)
     return SystemStatusResponse(
         app_name=cfg.app_name,
         gemini_configured=cfg.is_gemini_configured,
@@ -117,7 +134,7 @@ def health_status(
         anthropic_model=cfg.anthropic_model,
         full_live_ready=cfg.all_three_configured,
         partial_live_ready=cfg.any_provider_configured,
-        providers=_build_provider_status(cfg),
+        providers=providers,
         market_data_adapter=adapter.adapter_name,
         demo_mode_available=True,
         database_ready=db is not None,
@@ -126,9 +143,21 @@ def health_status(
 
 
 @app.get("/api/providers/status", response_model=list[ProviderStatusItem])
-def get_provider_statuses(cfg: Settings = Depends(get_settings)) -> list[ProviderStatusItem]:
-    """Return safe configuration states without ever exposing API key values."""
-    return _build_provider_status(cfg)
+def get_provider_status_endpoint(
+    cfg: Settings = Depends(get_settings),
+) -> list[ProviderStatusItem]:
+    """Return cached/configured provider states without ever exposing API key values."""
+    return get_provider_statuses(cfg, run_live_probe=False)
+
+
+@app.post("/api/providers/verify", response_model=list[ProviderStatusItem])
+def verify_provider_connections(
+    request: Request,
+    cfg: Settings = Depends(get_settings),
+) -> list[ProviderStatusItem]:
+    """Run lightweight zero-token live probes for all configured providers and cache results."""
+    _enforce_rate_limit(request, cfg)
+    return get_provider_statuses(cfg, run_live_probe=True, force_refresh=True)
 
 
 @app.get("/api/companies", response_model=list[Company])
@@ -162,11 +191,13 @@ def get_company_market_data(
 
 @app.post("/api/research/runs", response_model=ResearchRun)
 def start_research_run(
+    request: Request,
     payload: StartResearchRequest,
     cfg: Settings = Depends(get_settings),
     db: Database = Depends(get_db),
     adapter: MarketDataAdapter = Depends(get_market_adapter),
 ) -> ResearchRun:
+    _enforce_rate_limit(request, cfg)
     try:
         normalized = normalize_ticker(payload.ticker)
         return execute_research_run(
@@ -222,11 +253,13 @@ def list_shock_scenarios() -> list[ShockScenarioTemplate]:
 
 @app.post("/api/shock/submit", response_model=MarketShockEvent)
 def submit_market_shock(
+    request: Request,
     payload: MarketShockSubmission,
     cfg: Settings = Depends(get_settings),
     db: Database = Depends(get_db),
     adapter: MarketDataAdapter = Depends(get_market_adapter),
 ) -> MarketShockEvent:
+    _enforce_rate_limit(request, cfg)
     try:
         return run_market_shock_test(
             submission=payload,

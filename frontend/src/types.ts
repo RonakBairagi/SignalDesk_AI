@@ -15,14 +15,32 @@ export type AgentRole = 'bull' | 'bear' | 'skeptic' | 'judge';
 export type ProviderId = 'gemini' | 'openai' | 'anthropic' | 'demo';
 export type ExecutionMode = 'full_live' | 'partial_live' | 'demo_mode';
 
+export type ProviderState =
+  | 'not_configured'
+  | 'configured_unverified'
+  | 'connected'
+  | 'auth_failed'
+  | 'model_unavailable'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'timed_out'
+  | 'configured'
+  | 'missing'
+  | 'error';
+
 export interface ProviderStatusItem {
   provider: ProviderId;
   display_name: string;
   assigned_roles: string[];
-  status: 'configured' | 'missing' | 'available' | 'unavailable' | 'error';
+  status: ProviderState;
   configured: boolean;
+  verified?: boolean;
   model: string;
   setup_url: string;
+  diagnostic_message?: string;
+  last_checked_at?: string | null;
+  latency_ms?: number | null;
+  cached?: boolean;
 }
 
 export interface SystemStatus {

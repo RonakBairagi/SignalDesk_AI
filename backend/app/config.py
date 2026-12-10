@@ -35,11 +35,14 @@ class Settings(BaseModel):
     openai_api_key: str | None = Field(default=None)
     openai_model: str = Field(default="gpt-4o-mini")
     anthropic_api_key: str | None = Field(default=None)
-    anthropic_model: str = Field(default="claude-3-5-haiku-latest")
+    anthropic_model: str = Field(default="claude-haiku-4-5")
     database_path: str = Field(default=str(_BACKEND_DIR / "signaldesk.db"))
     ai_request_timeout_seconds: float = Field(default=45.0, ge=5.0, le=180.0)
     ai_max_retries: int = Field(default=2, ge=0, le=5)
     ai_max_output_tokens: int = Field(default=1400, ge=256, le=4096)
+    provider_verify_cache_ttl_seconds: int = Field(default=300, ge=10, le=3600)
+    rate_limit_window_seconds: int = Field(default=60, ge=10, le=600)
+    rate_limit_max_requests: int = Field(default=20, ge=2, le=200)
     market_data_timeout_seconds: float = Field(default=15.0, ge=3.0, le=60.0)
     max_shock_payload_chars: int = Field(default=12000, ge=500, le=50000)
     cors_origins: list[str] = Field(
@@ -101,11 +104,14 @@ def get_settings() -> Settings:
         openai_api_key=os.getenv("OPENAI_API_KEY") or None,
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
-        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip() or "claude-3-5-haiku-latest",
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5").strip() or "claude-haiku-4-5",
         database_path=db_path,
         ai_request_timeout_seconds=float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "45")),
         ai_max_retries=int(os.getenv("AI_MAX_RETRIES", "2")),
         ai_max_output_tokens=int(os.getenv("AI_MAX_OUTPUT_TOKENS", "1400")),
+        provider_verify_cache_ttl_seconds=int(os.getenv("PROVIDER_VERIFY_CACHE_TTL_SECONDS", "300")),
+        rate_limit_window_seconds=int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")),
+        rate_limit_max_requests=int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "20")),
         market_data_timeout_seconds=float(os.getenv("MARKET_DATA_TIMEOUT_SECONDS", "15")),
         cors_origins=origins,
         cors_origin_regex=raw_regex,

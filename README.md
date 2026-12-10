@@ -43,9 +43,9 @@ Copy `.env.example` to `.env` locally (never commit `.env` or real secrets — `
 Official API key portals:
 - **Google Gemini:** https://aistudio.google.com/apikey (`GEMINI_API_KEY`, `GEMINI_MODEL`, e.g. `gemini-2.5-flash`)
 - **OpenAI:** https://platform.openai.com/api-keys (`OPENAI_API_KEY`, `OPENAI_MODEL`, e.g. `gpt-4o-mini`)
-- **Anthropic Claude:** https://platform.claude.com/keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, e.g. `claude-3-5-haiku-latest`)
+- **Anthropic Claude:** https://platform.claude.com/keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, e.g. `claude-haiku-4-5`)
 
-Safe provider status can be inspected at `GET /api/providers/status` or `GET /api/health` (returns `configured` / `missing` states and model names only — never secret values).
+Safe provider status can be inspected at `GET /api/providers/status` or verified live via `POST /api/providers/verify` (or the **Provider Diagnostics** button in the UI), which caches lightweight model-metadata checks without exposing secret values.
 
 To test a configured provider after adding keys to `.env` and restarting the backend:
 1. Open `http://localhost:5173`.

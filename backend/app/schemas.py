@@ -24,7 +24,19 @@ AgentRole = Literal["bull", "bear", "skeptic", "judge"]
 ProviderId = Literal["gemini", "openai", "anthropic", "demo"]
 ExecutionMode = Literal["full_live", "partial_live", "demo_mode"]
 RunMode = Literal["full_live", "partial_live", "demo_mode", "live_ai"]
-ProviderState = Literal["configured", "missing", "available", "unavailable", "error"]
+ProviderState = Literal[
+    "not_configured",
+    "configured_unverified",
+    "connected",
+    "auth_failed",
+    "model_unavailable",
+    "rate_limited",
+    "unavailable",
+    "timed_out",
+    "configured",
+    "missing",
+    "error",
+]
 
 
 class Company(BaseModel):
@@ -431,8 +443,13 @@ class ProviderStatusItem(BaseModel):
     assigned_roles: list[str]
     status: ProviderState
     configured: bool
+    verified: bool = False
     model: str
     setup_url: str
+    diagnostic_message: str = ""
+    last_checked_at: str | None = None
+    latency_ms: int | None = None
+    cached: bool = False
 
 
 class SystemStatusResponse(BaseModel):

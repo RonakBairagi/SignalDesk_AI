@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, ArrowRight, CheckCircle2, FileText, Play, RefreshCw } from 'lucide-react';
 import { formatInr, formatTimestamp } from '../api';
 import type { CompanyResearchBundle, ExecutionMode, ResearchRun, SystemStatus } from '../types';
-import { FreshnessBadge, ModeBadge, VerificationBadge } from './StatusBadges';
+import { FreshnessBadge, ModeBadge, ProviderStateBadge, VerificationBadge } from './StatusBadges';
 
 interface OverviewViewProps {
   ticker: string;
@@ -19,6 +19,7 @@ interface OverviewViewProps {
   onSelectRun: (run: ResearchRun) => void;
   onNavigate: (tab: 'company' | 'council' | 'evidence' | 'shock' | 'portfolio' | 'report') => void;
   onRetryMarketData: () => void;
+  onOpenProviderSettings: () => void;
 }
 
 export function OverviewView({
@@ -36,6 +37,7 @@ export function OverviewView({
   onSelectRun,
   onNavigate,
   onRetryMarketData,
+  onOpenProviderSettings,
 }: OverviewViewProps) {
   const [question, setQuestion] = useState(
     'Evaluate recent fundamentals, market pricing, key risks, and near-term evidence balance for an educational research overview.'
@@ -121,11 +123,13 @@ export function OverviewView({
           <div className="metric-box">
             <div className="metric-label">Latest Daily Close</div>
             <div className="metric-value mono">
-              {bundleLoading
-                ? 'Loading...'
-                : typeof bundle?.latest_price?.value === 'number'
-                  ? formatInr(bundle.latest_price.value)
-                  : 'Unavailable'}
+              {bundleLoading && !bundle ? (
+                <div className="skeleton" style={{ width: '70%', height: 24, marginTop: 4 }} />
+              ) : typeof bundle?.latest_price?.value === 'number' ? (
+                formatInr(bundle.latest_price.value)
+              ) : (
+                'Unavailable'
+              )}
             </div>
             <div className="metric-sub">
               {bundle?.latest_price ? `Freshness: ${bundle.latest_price.freshness_status}` : 'No observation'}
@@ -184,16 +188,27 @@ export function OverviewView({
         </div>
 
         {status?.providers && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 12 }}>
             {status.providers.map((p) => (
-              <span
+              <div
                 key={p.provider}
-                className={`badge ${p.configured ? 'badge-positive' : 'badge-neutral'}`}
-                title={`${p.assigned_roles.join(', ')} — ${p.model}`}
+                className="card-subtle"
+                style={{
+                  padding: '5px 10px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 12,
+                }}
+                title={p.diagnostic_message || `${p.assigned_roles.join(', ')} — ${p.model}`}
               >
-                {p.display_name}: {p.configured ? `Configured (${p.model})` : 'Missing Key'}
-              </span>
+                <span style={{ fontWeight: 600 }}>{p.display_name.replace(' API', '')}</span>
+                <ProviderStateBadge status={p.status} />
+              </div>
             ))}
+            <button type="button" className="btn btn-sm" onClick={onOpenProviderSettings}>
+              Provider Diagnostics
+            </button>
           </div>
         )}
 
